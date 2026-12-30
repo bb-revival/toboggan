@@ -208,3 +208,156 @@ fn apply_only_records_build_candidates_and_a_build_run_settles_them() {
     assert_eq!(sweep(&["--apply-only"]).as_deref(), Some("applies"));
     assert_eq!(sweep(&[]).as_deref(), Some("builds"));
 }
+
+/// Run toboggan as a job (`BKT_JOB_LOG`), with nothing following it; its events.
+fn job(repo: &Path, log: &Path, args: &[&str]) -> Vec<Event> {
+    let out = std::fs::File::create(log).unwrap();
+    let events = log.with_extension("events");
+    let _ = std::fs::remove_file(&events);
+    Command::new(env!("CARGO_BIN_EXE_toboggan"))
+        .current_dir(repo)
+        .env("BKT_EVENTS", &events)
+        .env("BKT_JOB_LOG", log)
+        .env_remove("BKT_BASE")
+        .env_remove("BKT_REPO")
+        .args(args)
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .status()
+        .unwrap();
+    std::fs::read_to_string(&events)
+        .unwrap()
+        .lines()
+        .filter_map(toboggan::events::parse)
+        .collect()
+}
+
+/// A sweep run as a job keeps its own report, summary table included, and clears its marker only
+/// when it completes. No browser takes part.
+#[test]
+fn a_sweep_job_keeps_its_report_and_clears_its_marker_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo(tmp.path());
+    let base = commit(&repo, "a.c", "base");
+    let c1 = commit(&repo, "b.c", "first");
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    let run = tmp.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    let list = tmp.path().join("list");
+    std::fs::write(&list, format!("{c1}\n")).unwrap();
+    let marker = run.join("reconfig-pending");
+    std::fs::write(&marker, "").unwrap();
+    let log = tmp.path().join("sweep.log");
+    let args = |cmd: &'static str| -> Vec<String> {
+        [
+            "run",
+            "--base",
+            &base,
+            "--candidates",
+            list.to_str().unwrap(),
+            "--run-dir",
+            run.to_str().unwrap(),
+            "--pending-marker",
+            marker.to_str().unwrap(),
+            "--build-cmd",
+            cmd,
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    let go = |cmd: &'static str| {
+        let a = args(cmd);
+        job(
+            &repo,
+            &log,
+            &a.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    };
+
+    // The baseline does not build: the sweep fails, the marker stays, the report says why.
+    let evs = go("false");
+    assert_eq!(finished(&evs).0, Outcome::Failed);
+    assert!(marker.exists());
+    let list = toboggan::archive::list(&repo);
+    assert_eq!(list.len(), 1);
+    assert!(list[0].body().contains("Error: "), "{}", list[0].body());
+
+    let evs = go("true");
+    assert_eq!(finished(&evs).0, Outcome::Ok);
+    assert!(!marker.exists());
+    let Some(Event::Finished {
+        archived: Some(path),
+        ..
+    }) = evs.last()
+    else {
+        panic!("{:?}", evs.last());
+    };
+    let kept = std::fs::read_to_string(path).unwrap();
+    let body = kept.split_once('\n').unwrap().1;
+    assert!(kept.starts_with("toboggan report: sweep: sweep finished"));
+    // Everything the command printed, the summary after the last build included.
+    assert_eq!(body, std::fs::read_to_string(&log).unwrap());
+    assert!(body.contains("builds"), "{body}");
+    assert_eq!(
+        body,
+        std::fs::read_to_string(run.join("sweep-report.txt")).unwrap()
+    );
+    assert_eq!(toboggan::archive::list(&repo).len(), 2);
+
+    // Run by hand (no BKT_JOB_LOG) a command keeps no report.
+    let a = args("true");
+    events(&repo, &a.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(toboggan::archive::list(&repo).len(), 2);
+}
+
+/// A squish run as a job keeps its report where its kind keeps it: beside the per-commit records
+/// for an integrate, else in the preview's file.
+#[test]
+fn a_squish_job_keeps_its_report_by_kind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo(tmp.path());
+    commit(&repo, "a.c", "base");
+    git(&repo, &["checkout", "-q", "-b", "toboggan/one"]);
+    commit(&repo, "b.c", "first");
+    git(&repo, &["checkout", "-q", "main"]);
+    let log = tmp.path().join("job.log");
+    let records = tmp.path().join("records");
+    std::fs::create_dir(&records).unwrap();
+
+    let evs = job(
+        &repo,
+        &log,
+        &[
+            "squish",
+            "toboggan/one",
+            "--into",
+            "toboggan/p",
+            "--no-build",
+        ],
+    );
+    assert_eq!(finished(&evs).0, Outcome::Ok, "{evs:?}");
+    let evs = job(
+        &repo,
+        &log,
+        &[
+            "squish",
+            "toboggan/one",
+            "--into",
+            "toboggan/q",
+            "--continue",
+            "--build-cmd",
+            "true",
+            "--records",
+            records.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(finished(&evs).0, Outcome::Ok, "{evs:?}");
+    let mut kinds: Vec<String> = toboggan::archive::list(&repo)
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    kinds.sort();
+    assert_eq!(kinds, ["integrate", "squish"]);
+    assert!(records.join("report.txt").exists());
+    assert!(toboggan::squish::preview_report(&repo).unwrap().exists());
+}

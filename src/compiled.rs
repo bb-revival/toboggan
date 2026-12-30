@@ -157,7 +157,10 @@ fn worker(walk: &Walk, out_root: &Path, repo_root: &Path) -> BTreeSet<String> {
             walk.cv.notify_all();
         }
         if walk.outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // This was the last outstanding directory; wake any parked workers so they can exit.
+            // This was the last outstanding directory; wake any parked workers so they can exit. The
+            // queue lock is taken first: a worker that has read a nonzero count but not parked yet
+            // still holds it, and would otherwise miss this wakeup and wait forever.
+            let _q = walk.queue.lock().unwrap();
             walk.cv.notify_all();
         }
     }

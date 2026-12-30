@@ -8,8 +8,8 @@
 # Later files override earlier ones; variables already set in the environment are kept only
 # when no file sets them. Files are sourced with `set -a`, so plain KEY=value lines are exported.
 #
-# `toboggan self-update` pulls the checkout and rebuilds it (no `cargo clean` needed: cargo
-# rebuilds what changed).
+# `toboggan self-update` pulls the checkout, rebuilds it (no `cargo clean` needed: cargo rebuilds
+# what changed) and restarts what still runs the old build (scripts/self-update.sh).
 
 TOBOGGAN_HOME=${TOBOGGAN_HOME:-"$HOME/.local/toboggan"}
 bin="$TOBOGGAN_HOME/target/release/toboggan"
@@ -28,7 +28,7 @@ load "${TOBOGGAN_ENV:-}"
 
 if [ "$1" = self-update ]; then
 	cd "$TOBOGGAN_HOME" || exit 1
-	git pull --ff-only && exec cargo build --release
+	git pull --ff-only && exec sh scripts/self-update.sh "$TOBOGGAN_HOME"
 fi
 
 if [ ! -x "$bin" ]; then

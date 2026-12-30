@@ -25,7 +25,7 @@ skipped; `started.version` is raised when an existing event changes shape.
 | `phase` | `phase` (`setup`, `baseline`) | sweep |
 | `progress` | `done`, `total`, `sha`?, `label`? | sweep (per commit), integrate (per step) |
 | `verdict` | `sha`, `status` (a results label) | sweep |
-| `finished` | `outcome`, `reason`?, `summary`, `branch`?, `head`?, `report`? | every command |
+| `finished` | `outcome`, `reason`?, `summary`, `branch`?, `head`?, `report`?, `archived`? | every command |
 
 `outcome`:
 
@@ -44,6 +44,22 @@ Commands that know their outcome report it (`run`, `integrate`, `squish`, `merge
 The browser starts every child job with a pipe as fd 3 and `BKT_EVENTS=fd:3`. A job's progress
 bar, its commit in hand and its verdict come from events; its text output is shown in the report
 pane and is never parsed. A child that exits without `finished` is shown as failed.
+
+## Running a command as a job (`BKT_JOB_LOG`)
+
+Whatever starts a sweep or a squish as a job sends its output to a file and names that file in `BKT_JOB_LOG`
+(`src/job.rs`). The command then ends the job itself, before it emits `finished`: the file's text is
+kept as the job's report (`sweep-report.txt` in the run directory, or the integrate's or squish's fixed file) and
+archived under `reports/`, and `finished.archived` names the archived copy. A config-change sweep also
+removes its `reconfig-pending` marker once it completes. None of this needs the starter to be running
+still. Without the variable a command keeps no report.
+
+```sh
+BKT_JOB_LOG=/tmp/sweep.log toboggan run --candidates list.txt >/tmp/sweep.log 2>&1
+```
+
+A job killed before its `finished` event keeps nothing itself; its output stays in the file, and the browser, when
+it is following the job, archives it.
 
 ## Worker control socket
 

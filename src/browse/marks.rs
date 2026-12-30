@@ -17,6 +17,27 @@ impl App {
         let sha = r.sha.clone();
         let present = r.present();
         let idx = self.current_index();
+        // Reverting an import removes the tree it brought in, so Space leaves it alone; `r` still
+        // marks it.
+        if force.is_none() && present && r.whole && !self.marks.contains_key(&sha) {
+            self.say("brings code in whole: not a commit to revert", false);
+            self.step(self.mark_step);
+            return;
+        }
+        // Neither does Space take a CVE's fix out of the tree (docs/verbs.md R1).
+        let holds = idx.filter(|_| force.is_none() && !self.marks.contains_key(&sha));
+        let holds = holds.map_or(Vec::new(), |i| self.cat.reopened_by_revert(i));
+        if !holds.is_empty() {
+            self.say(
+                format!(
+                    "in the tree, and {}: not marked",
+                    crate::reopen::why(Direction::Revert, &holds)
+                ),
+                false,
+            );
+            self.step(self.mark_step);
+            return;
+        }
         // Whether this press continues a run of Space presses whose marks are the newest change.
         let joins = force.is_none()
             && self.space_run.is_some_and(|(at, depth)| {
@@ -34,6 +55,9 @@ impl App {
             None if present => Direction::Revert,
             None => Direction::Pick,
         };
+        if force == Some(Direction::Revert) {
+            self.may_reopen.insert(sha.clone());
+        }
         if self.set_marks(vec![(sha, Some(dir))]) > 0 {
             if joins && self.mark_undo.len() >= 2 {
                 let last = self.mark_undo.pop().unwrap_or_default();
@@ -46,6 +70,11 @@ impl App {
                     "marked, but it touches no file this build compiles (no effect on the device)",
                     true,
                 );
+            } else if let Some(warning) = idx
+                .filter(|_| dir == Direction::Revert)
+                .and_then(|i| self.revert_warning(i))
+            {
+                self.say(warning, true);
             } else if dir == Direction::Revert {
                 self.say("marked to REVERT: it is in the tree and comes out", false);
             }
@@ -54,6 +83,22 @@ impl App {
             .is_none()
             .then(|| (Instant::now(), self.mark_undo.len()));
         self.step(self.mark_step);
+    }
+
+    /// What speaks against the revert just marked for row `idx`, if anything does.
+    fn revert_warning(&self, idx: usize) -> Option<String> {
+        let reopened = self.cat.reopened_by_revert(idx);
+        if !reopened.is_empty() {
+            return Some(format!(
+                "marked to REVERT, but it holds the fix for {}: open again without it.  'u' unmarks",
+                reopened.join(", ")
+            ));
+        }
+        let files = self.cat.revert_conflict(&self.cat.rows[idx].sha)?;
+        Some(format!(
+            "marked to REVERT, but the last try conflicted in {}.  'u' unmarks",
+            files.join(", ")
+        ))
     }
 
     /// `u`: unmark the selected commit and step on the way the cursor last moved.
@@ -89,6 +134,39 @@ impl App {
         n
     }
 
+    /// After a base move: take off the marks of `batch` (integrated, or dropped and reported) and
+    /// those whose direction no longer fits the commit (a pick now in the tree, a revert of a
+    /// change no longer there); the rest stay. With `onward` (the new base descends from the old) a
+    /// change is only gone when a revert took it out: that the tree carries an upstream commit under
+    /// another sha was known from the old base's sweep and survey, which the new one does not have
+    /// yet. A commit without a row is one
+    /// of the history not read yet: a revert of it stands, a pick of it is in the tree. Returns how
+    /// many of the marks outside `batch` were taken off.
+    pub(super) fn drop_settled_marks(&mut self, batch: &[String], onward: bool) -> usize {
+        for sha in batch {
+            self.marks.remove(sha);
+        }
+        let rows: HashMap<&str, (bool, bool)> = self
+            .cat
+            .rows
+            .iter()
+            .map(|r| {
+                let gone = r.in_tree == Some(false);
+                (r.sha.as_str(), (r.present(), gone))
+            })
+            .collect();
+        let before = self.marks.len();
+        self.marks.retain(|sha, dir| {
+            let (present, gone) = rows.get(sha.as_str()).copied().unwrap_or((true, false));
+            match dir {
+                Direction::Pick => !present,
+                Direction::Revert => present || onward && !gone,
+            }
+        });
+        self.after_mark_change();
+        before - self.marks.len()
+    }
+
     /// `U`: undo the last mark change (one run of Space presses, one `r` or `u`, or an accepted
     /// secure offer), and put the cursor on the first commit it concerned.
     pub(super) fn undo_marks(&mut self) {
@@ -117,26 +195,5 @@ impl App {
     /// The marked commits.
     pub fn marks(&self) -> &HashMap<String, Direction> {
         &self.marks
-    }
-
-    /// Redraw what shows the marks outside the list: the secure report's mark column.
-    pub(super) fn after_mark_change(&mut self) {
-        let Some(r) = &self.secure_view else { return };
-        let shas = r.shas();
-        let marked = shas.iter().filter(|s| self.marks.contains_key(*s)).count();
-        let body = r.text_with(|e| {
-            match self.marks.get(&e.sha) {
-                Some(Direction::Pick) => "[+]",
-                Some(Direction::Revert) => "[-]",
-                None => "[ ]",
-            }
-            .to_string()
-        });
-        let text = format!(
-            "marked {marked} of {} commit(s): [+] pick, [-] revert, [ ] not marked\n{body}",
-            shas.len()
-        );
-        let (view, _) = style_log(&text);
-        self.doc = Some((" secure report  (w closes) ".to_string(), view));
     }
 }

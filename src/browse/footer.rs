@@ -38,7 +38,7 @@ impl App {
             return cache.2;
         }
         let repo = &self.cat.repo;
-        let due = crate::git::head(repo).is_ok_and(|head| {
+        let due = crate::work::head(repo).is_ok_and(|head| {
             head != self.cat.base
                 && crate::git::is_ancestor(repo, &head, &self.cat.base).unwrap_or(false)
         });
@@ -97,7 +97,8 @@ impl App {
             "P" | "E" => self.marks.is_empty(),
             "I" => {
                 self.build_cmd.is_none()
-                    || (self.marks.is_empty() && self.secure_offer().is_empty())
+                    || self.secure_view.is_none()
+                        && (self.marks.is_empty() && self.secure_offer().is_empty())
             }
             "S" => self.build_cmd.is_none(),
             // M merges a result or integrates batches first (docs/verbs.md M1, M2).

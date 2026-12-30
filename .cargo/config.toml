@@ -2,3 +2,12 @@
 # depend on the machine's ~/.config/toboggan/config.env. A BKT_CONFIG already in the environment wins.
 [env]
 BKT_CONFIG = { value = "none", force = false }
+# Git started by the tests' own helpers runs no automatic maintenance either (see `git::cmd`): a
+# detached `git maintenance run --auto` races the commands that follow it on the same repository.
+GIT_CONFIG_COUNT = { value = "1", force = false }
+GIT_CONFIG_KEY_0 = { value = "maintenance.auto", force = false }
+GIT_CONFIG_VALUE_0 = { value = "false", force = false }
+# The reference-tree test serves a repository over file://. Distribution builds of git with the 2024
+# security fixes refuse that when git fetches missing blobs by itself, and ignore the repository's own
+# setting for it, so it is allowed from here.
+GIT_ALLOW_PROTOCOL = { value = "file:https:http:ssh:git", force = false }

@@ -36,13 +36,16 @@ pub struct Annotation {
 }
 
 /// Extract the mainline shas and stable-fix trailers from a commit message. Shas are lower-cased and
-/// de-duplicated in first-seen order.
+/// de-duplicated in first-seen order. The paragraph of a revert that names what it takes out
+/// (`reverted`) is no provenance: such a commit undoes the upstream change it names.
 pub fn from_message(message: &str) -> Annotation {
     let mut ann = Annotation::default();
     let mut seen = HashSet::new();
+    let mut undoes = false;
     for line in message.lines() {
         let trimmed = line.trim();
-        if let Some(sha) = upstream_sha(trimmed) {
+        undoes = in_revert(trimmed, undoes);
+        if let Some(sha) = upstream_sha(trimmed).filter(|_| !undoes) {
             if seen.insert(sha.clone()) {
                 ann.upstream_shas.push(sha);
             }
@@ -55,6 +58,34 @@ pub fn from_message(message: &str) -> Annotation {
         }
     }
     ann
+}
+
+/// Whether `line` belongs to the paragraph that begins with `This reverts commit`, given whether the
+/// line before it did.
+fn in_revert(line: &str, before: bool) -> bool {
+    line.starts_with(REVERTS) || (before && !line.is_empty())
+}
+
+const REVERTS: &str = "This reverts commit ";
+
+/// The commits a revert's message says it takes out: the reverted commit, and the mainline commit it
+/// came from where the message names it (`This reverts commit X which is commit Y upstream.`, often
+/// wrapped after `is`). Full shas only.
+pub fn reverted(message: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut inside = false;
+    for line in message.lines().map(str::trim) {
+        inside = in_revert(line, inside);
+        if !inside {
+            continue;
+        }
+        for w in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if let Some(sha) = hex40(w).filter(|s| !out.contains(s)) {
+                out.push(sha);
+            }
+        }
+    }
+    out
 }
 
 /// The mainline sha a backport-provenance line records, if the line is one. Recognizes the stable form
@@ -127,6 +158,68 @@ fn is_cc_stable_trailer(line: &str) -> bool {
     lower.starts_with("cc:") && lower.contains("stable@vger.kernel.org")
 }
 
+/// The text of every `.dyad` (true) and `.sha1` (false) file under a vulns checkout, with its CVE.
+pub(crate) fn records(vulns_dir: &Path) -> Vec<(String, bool, String)> {
+    let root = {
+        let cve = vulns_dir.join("cve");
+        if cve.is_dir() {
+            cve
+        } else {
+            vulns_dir.to_path_buf()
+        }
+    };
+    // Only `.dyad` and `.sha1` files are read (the `.json` and `.mbox` beside them are larger and
+    // unused); the reads are spread over the machine's cores, then indexed in one pass.
+    let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let dyad = name.ends_with(".dyad");
+            if !dyad && !name.ends_with(".sha1") {
+                continue;
+            }
+            if let Some(cve) = cve_id_in(name) {
+                files.push((cve, path, dyad));
+            }
+        }
+    }
+    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = files.len().div_ceil(jobs).max(1);
+    let texts: Vec<Option<String>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|c| {
+                sc.spawn(move || {
+                    c.iter()
+                        .map(|(_, p, _)| std::fs::read_to_string(p).ok())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    files
+        .into_iter()
+        .zip(texts)
+        .filter_map(|((cve, _, dyad), text)| Some((cve, dyad, text?)))
+        .collect()
+}
+
 /// A commit-sha to CVE-id index built from a local vulns checkout, split into fixing and introducing
 /// commits so the two are never conflated.
 #[derive(Clone)]
@@ -137,6 +230,8 @@ pub struct CveIndex {
     introducers: HashMap<String, Vec<String>>,
     /// CVEs with a `.dyad` line whose introducer is `0` (present since before git history).
     since_forever: HashSet<String>,
+    /// CVE -> its `.dyad` text, which pairs each fix with the version it was published in.
+    dyads: HashMap<String, String>,
 }
 
 impl CveIndex {
@@ -145,72 +240,20 @@ impl CveIndex {
     /// and field 4 (when it is a real sha, not `0`) as a fixing commit. The `.sha1` file carries the
     /// mainline fix sha. The scan is bounded to `cve/` when present.
     pub fn build(vulns_dir: &Path) -> Result<Self> {
-        let root = {
-            let cve = vulns_dir.join("cve");
-            if cve.is_dir() {
-                cve
-            } else {
-                vulns_dir.to_path_buf()
-            }
-        };
         let mut idx = CveIndex {
             fix: HashMap::new(),
             introduce: HashMap::new(),
             introducers: HashMap::new(),
             since_forever: HashSet::new(),
+            dyads: HashMap::new(),
         };
-        // Only `.dyad` and `.sha1` files are read (the `.json` and `.mbox` beside them are larger and
-        // unused); the reads are spread over the machine's cores, then indexed in one pass.
-        let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
-        let mut stack = vec![root];
-        while let Some(dir) = stack.pop() {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(path);
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let dyad = name.ends_with(".dyad");
-                if !dyad && !name.ends_with(".sha1") {
-                    continue;
-                }
-                if let Some(cve) = cve_id_in(name) {
-                    files.push((cve, path, dyad));
-                }
-            }
-        }
-        let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let chunk = files.len().div_ceil(jobs).max(1);
-        let texts: Vec<Option<String>> = std::thread::scope(|sc| {
-            let handles: Vec<_> = files
-                .chunks(chunk)
-                .map(|c| {
-                    sc.spawn(move || {
-                        c.iter()
-                            .map(|(_, p, _)| std::fs::read_to_string(p).ok())
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
-        for ((cve, _, dyad), text) in files.iter().zip(texts) {
-            let Some(text) = text else { continue };
-            if *dyad {
-                idx.ingest_dyad(cve, &text);
+        for (cve, dyad, text) in records(vulns_dir) {
+            if dyad {
+                idx.ingest_dyad(&cve, &text);
+                idx.dyads.insert(cve, text);
             } else if let Some(sha) = hex40(text.trim()) {
                 // The mainline fix sha, one per file.
-                add(&mut idx.fix, sha, cve);
+                add(&mut idx.fix, sha, &cve);
             }
         }
         Ok(idx)
@@ -256,6 +299,16 @@ impl CveIndex {
             self.introducers.get(cve).map_or(&[][..], Vec::as_slice),
             self.since_forever.contains(cve),
         )
+    }
+
+    /// Every CVE with its `.dyad` text.
+    pub fn dyads(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.dyads.iter().map(|(c, t)| (c.as_str(), t.as_str()))
+    }
+
+    /// The `.dyad` text of `cve`.
+    pub fn dyad(&self, cve: &str) -> Option<&str> {
+        self.dyads.get(cve).map(String::as_str)
     }
 
     /// Distinct fixing and introducing shas indexed, for a one-line load report.
@@ -378,6 +431,18 @@ mod tests {
     }
 
     #[test]
+    fn a_revert_does_not_carry_what_it_takes_out() {
+        let (x, y, z) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let m = format!(
+            "Revert \"usb: fix\"\n\nThis reverts commit {x} which is\ncommit {y} upstream.\n\n\
+             It breaks the ABI.\n\n(cherry picked from commit {z})\n"
+        );
+        assert_eq!(from_message(&m).upstream_shas, vec![z]);
+        assert_eq!(reverted(&m), vec![x, y]);
+        assert!(reverted("usb: fix\n\nSee the revert.\n").is_empty());
+    }
+
+    #[test]
     fn ignores_abbreviated_shas() {
         // A Fixes trailer carries an abbreviated sha; it must not be read as upstream provenance.
         let m = "x\n\nFixes: b49663c8fb49 (\"y\")\n";
@@ -423,6 +488,7 @@ mod tests {
             introduce: HashMap::new(),
             introducers: HashMap::new(),
             since_forever: HashSet::new(),
+            dyads: HashMap::new(),
         };
         // introduced_ver:introduced_sha:fixed_ver:fixed_sha
         idx.ingest_dyad(

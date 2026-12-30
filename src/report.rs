@@ -292,11 +292,73 @@ fn print_catalog_row(cat: &Catalog, i: usize) {
     println!("{}", line.trim_end());
 }
 
+/// The result of `cves --code`: the count of each finding, then the CVEs that ask for something, each
+/// with the fix it was judged by and the files that fix touches.
+pub fn print_code_check(
+    repo: &Path,
+    base: &str,
+    all: &[crate::code_check::Checked],
+) -> anyhow::Result<()> {
+    use crate::code_check::Finding;
+    let (series, sub) = crate::code_check::version_at(repo, base)?;
+    println!(
+        "CVE fixes against the code at {} (Makefile: {series}.{sub})\n",
+        crate::git::short(base)
+    );
+    for f in Finding::ALL {
+        let n = all.iter().filter(|c| c.finding == f).count();
+        println!("{n:>6}  {:<10} {}", f.label(), f.meaning());
+    }
+    let asks = [
+        Finding::Missing,
+        Finding::Backport,
+        Finding::Unclear,
+        Finding::NoFix,
+        Finding::NoCommit,
+    ];
+    for f in asks {
+        let mut rows = all.iter().filter(|c| c.finding == f).peekable();
+        if rows.peek().is_none() {
+            continue;
+        }
+        println!("\n== {} ==", f.label());
+        for c in rows {
+            let (v, sha) = c.fix.as_ref().map_or(("-", "-"), |(v, s)| (v, s));
+            let files = match c.files.len() {
+                0..=3 => c.files.join(" "),
+                n => format!("{} and {} more", c.files[..2].join(" "), n - 2),
+            };
+            println!(
+                "{:<17} {v:<9} {:<12} {files}",
+                c.cve,
+                crate::git::short(sha)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What to do about a CVE of the tree that the upstream has no fix for.
+fn without_upstream_fix(f: &crate::catalog::CveFacts, state: crate::catalog::State) -> String {
+    match (&f.elsewhere, state) {
+        (Some(p), _) => crate::advice::published(p),
+        (None, crate::catalog::State::CveKeep) => {
+            "no fix published, and a revert conflicts or reopens a CVE: leave it".to_string()
+        }
+        (None, _) => "no fix published: revert".to_string(),
+    }
+}
+
 /// The CVE census over a catalog: every CVE an in-tree commit introduces, with its state and what fixes
 /// it, worst first; then CVE fixes available upstream for CVEs not introduced in the loaded rows.
 pub fn print_cves(cat: &Catalog) {
     use crate::catalog::State;
     let mut rows: Vec<(State, String)> = Vec::new();
+    let open: std::collections::HashMap<String, State> = cat
+        .tree_cves_open()
+        .into_iter()
+        .map(|(cve, _, state)| (cve, state))
+        .collect();
     for (cve, f) in cat.cves() {
         if f.introduced_present.is_empty() {
             continue;
@@ -314,11 +376,8 @@ pub fn print_cves(cat: &Catalog) {
             .collect();
         let (state, how) = if relevant.is_empty() {
             (State::Irrelevant, "introducer not compiled".to_string())
-        } else if let Some(&j) = f.fixed_present.first() {
-            (
-                State::CvePatched,
-                format!("fixed in tree by {}", cat.rows[j].short()),
-            )
+        } else if f.is_fixed() {
+            (State::CvePatched, cat.fixed_how(f))
         } else if !f.fix_available.is_empty() && cat.compiled_fixes(f).is_empty() {
             // The fixes touch no compiled file, so the vulnerable code is not built either.
             (
@@ -338,8 +397,19 @@ pub fn print_cves(cat: &Catalog) {
                 State::CveOnTree,
                 format!("fix upstream: {}", fixes.join(", ")),
             )
+        } else if relevant.iter().all(|&i| cat.rows[i].whole) {
+            // The code came in with an import (`Row::whole`): no commit to pick or to revert.
+            let how = match &f.elsewhere {
+                Some(p) => crate::advice::published(p),
+                None => "no fix published".to_string(),
+            };
+            (
+                State::OnTree,
+                format!("{how}; came in with an import, nothing to revert"),
+            )
         } else {
-            (State::CveToRevert, "no fix in range: revert".to_string())
+            let state = open.get(cve).copied().unwrap_or(State::CveToRevert);
+            (state, without_upstream_fix(f, state))
         };
         rows.push((
             state,
@@ -366,15 +436,19 @@ pub fn print_cves(cat: &Catalog) {
                     .collect();
                 format!("fix upstream: {}", fixes.join(", "))
             }
-            _ => "no fix in range: revert".to_string(),
+            _ => f.map_or_else(String::new, |f| without_upstream_fix(f, state)),
+        };
+        let from = if f.is_some_and(|f| f.introduced_deep.contains(&sha)) {
+            format!(
+                "introduced by {} (deep in history)",
+                crate::git::short(&sha)
+            )
+        } else {
+            "came in with an import".to_string()
         };
         rows.push((
             state,
-            format!(
-                "{:<9} {cve:<16} introduced by {} (deep in history)  {how}",
-                state.label(),
-                crate::git::short(&sha)
-            ),
+            format!("{:<9} {cve:<16} {from}  {how}", state.label()),
         ));
     }
     rows.sort();
@@ -384,10 +458,7 @@ pub fn print_cves(cat: &Catalog) {
     }
     let mut open: Vec<String> = Vec::new();
     for (cve, f) in cat.cves() {
-        if f.introduced_present.is_empty()
-            && f.fixed_present.is_empty()
-            && !f.fix_available.is_empty()
-        {
+        if f.introduced_present.is_empty() && !f.is_fixed() && !f.fix_available.is_empty() {
             let fixes: Vec<String> = f
                 .fix_available
                 .iter()

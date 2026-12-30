@@ -165,11 +165,24 @@ extern "C" fn handle_sigint(_sig: libc::c_int) {
 /// Stop: mark the process interrupted and forward SIGINT to the active build. Shared by the SIGINT
 /// handler and the worker's control socket.
 pub fn interrupt() {
+    crate::restart::cancel();
     INTERRUPTED.store(true, Ordering::SeqCst);
     let pgid = ACTIVE_PGID.load(Ordering::SeqCst);
     if pgid > 0 {
         unsafe {
             libc::killpg(pgid, libc::SIGINT);
+        }
+    }
+}
+
+/// `interrupt`, for a process that may be paused and is to stay so when it restarts itself: a
+/// stopped build is continued so that the interrupt reaches it, and the pause remains recorded.
+pub fn interrupt_paused() {
+    interrupt();
+    let pgid = ACTIVE_PGID.load(Ordering::SeqCst);
+    if pgid > 0 {
+        unsafe {
+            libc::killpg(pgid, libc::SIGCONT);
         }
     }
 }
@@ -310,7 +323,26 @@ fn terminate_group(pgid: i32) {
     }
 }
 
-/// Extract a short diagnostic excerpt from a build log: the first lines containing `error:`, capped so
+/// `line` with each path into a job's work tree made relative to the tree (everything up to and
+/// including its `worktree/` directory removed).
+fn tree_paths(line: &str) -> String {
+    const DIR: &str = "/worktree/";
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find(DIR) {
+        let start = rest[..at]
+            .rfind(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | '`'))
+            .map_or(0, |i| {
+                i + rest[i..].chars().next().map_or(1, char::len_utf8)
+            });
+        out.push_str(&rest[..start]);
+        rest = &rest[at + DIR.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extract a short diagnostic excerpt from a build log: the first distinct lines containing `error:`, capped so
 /// that the stored result stays small. Falls back to the last lines of the log when no `error:` marker
 /// is present (a linker or make failure may not use that token).
 pub fn error_excerpt(log_path: &Path, max_lines: usize) -> String {
@@ -331,12 +363,17 @@ pub fn error_excerpt(log_path: &Path, max_lines: usize) -> String {
                 || lower.contains("undefined reference")
                 || lower.contains("fatal:"))
     };
-    let errors: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|l| diagnostic(l))
-        .take(max_lines)
-        .collect();
+    // An error in a header repeats for every file that includes it; once says it all.
+    let mut errors: Vec<String> = Vec::new();
+    for l in lines.iter().copied().filter(|l| diagnostic(l)) {
+        let l = tree_paths(l);
+        if !errors.contains(&l) {
+            errors.push(l);
+            if errors.len() >= max_lines {
+                break;
+            }
+        }
+    }
     if !errors.is_empty() {
         return errors.join("\n");
     }
@@ -358,6 +395,19 @@ mod excerpt_tests {
         let p = dir.path().join("b.log");
         std::fs::write(&p, text).unwrap();
         error_excerpt(&p, n)
+    }
+
+    #[test]
+    fn a_repeated_error_is_kept_once_with_its_path_in_the_tree() {
+        let e =
+            "/home/b/.git/benos-kernel-tool/squish/shared/worktree/include/linux/gpio/driver.h:\
+                 287:27: error: member of anonymous union redeclares 'initialized'\n";
+        let log = format!("{e}  CC      a.o\n{e}{e}/x/worktree/b.c:1:2: error: other\n");
+        assert_eq!(
+            excerpt(&log, 5),
+            "include/linux/gpio/driver.h:287:27: error: member of anonymous union redeclares \
+             'initialized'\nb.c:1:2: error: other"
+        );
     }
 
     #[test]

@@ -77,7 +77,7 @@ fn relative(path: &str) -> String {
 /// symbols, in order.
 pub fn parse(excerpt: &str) -> Vec<Diagnostic> {
     let mut out: Vec<Diagnostic> = Vec::new();
-    for line in excerpt.lines() {
+    for line in ascii_quotes(excerpt).lines() {
         let lower = line.to_lowercase();
         let found = if let Some(pos) = line.find(": error: ") {
             let file = line[..pos].split(':').next().map(relative);
@@ -99,8 +99,93 @@ pub fn parse(excerpt: &str) -> Vec<Diagnostic> {
     out
 }
 
+/// `text` with the typographic quotes GCC prints in a UTF-8 locale replaced by ASCII ones.
+fn ascii_quotes(text: &str) -> String {
+    text.replace(['\u{2018}', '\u{2019}'], "'")
+}
+
+/// C keywords and type words that a quoted span of an error can hold beside the name it is about.
+const NOT_NAMES: &[&str] = &[
+    "struct", "union", "enum", "const", "volatile", "static", "inline", "extern", "void", "char",
+    "short", "int", "long", "signed", "unsigned", "float", "double", "sizeof", "return",
+];
+
+/// Every name the error lines of `excerpt` are about: the quoted identifier `parse` would take, or,
+/// for a line that quotes none on its own (`incomplete type 'struct foo'`), each identifier within
+/// its quotes. Each once, in order.
+pub fn names(excerpt: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |s: &str| {
+        if !out.iter().any(|o| o == s) {
+            out.push(s.to_string());
+        }
+    };
+    for line in ascii_quotes(excerpt).lines() {
+        let lower = line.to_lowercase();
+        let text = match line.find("error: ") {
+            Some(pos) => &line[pos..],
+            None if lower.contains("undefined") => line,
+            None => continue,
+        };
+        let is_name = |s: &str| {
+            !NOT_NAMES.contains(&s) && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        };
+        match quoted_ident(text).filter(|s| is_name(s)) {
+            Some(s) => add(&s),
+            None => text
+                .split('\'')
+                .skip(1)
+                .step_by(2)
+                .filter(|span| !span.contains(['/', '.']))
+                .flat_map(|span| span.split(|c| !ident_char(c)))
+                .filter(|s| is_name(s))
+                .for_each(&mut add),
+        }
+    }
+    out
+}
+
+/// The names the error lines of `excerpt` report as defined a second time, each once.
+pub fn defined_twice(excerpt: &str) -> Vec<String> {
+    let twice = |l: &str| {
+        let l = l.to_lowercase();
+        [
+            "redefinition of",
+            "redeclaration of",
+            "redeclares",
+            "redeclared",
+            "duplicate member",
+            "duplicate symbol",
+            "multiple definition of",
+        ]
+        .iter()
+        .any(|w| l.contains(w))
+    };
+    let lines: Vec<&str> = excerpt.lines().filter(|l| twice(l)).collect();
+    names(&lines.join("\n"))
+}
+
+/// The header files `excerpt` reports as not found, as the `#include` names them.
+pub fn missing_headers(excerpt: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in ascii_quotes(excerpt).lines() {
+        if !line.contains("file not found") && !line.contains("No such file or directory") {
+            continue;
+        }
+        let found = line
+            .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ':' | '<' | '>'))
+            .rfind(|w| w.ends_with(".h"));
+        if let Some(h) = found {
+            if !out.iter().any(|o| o == h) {
+                out.push(h.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// `sym` as an extended regular expression matching it as a whole identifier.
-fn word_regex(sym: &str) -> String {
+pub fn word_regex(sym: &str) -> String {
     format!("(^|[^A-Za-z0-9_]){sym}([^A-Za-z0-9_]|$)")
 }
 
@@ -125,13 +210,19 @@ fn describe(wt: &Path, sha: &str) -> String {
 
 /// Lines `sha`'s diff removes that mention `sym`.
 fn removes(wt: &Path, sha: &str, sym: &str) -> bool {
+    changes(wt, sha, '-', sym)
+}
+
+/// Whether the diff of `sha` has a line with `sign` (`+` or `-`) mentioning `sym`.
+fn changes(wt: &Path, sha: &str, sign: char, sym: &str) -> bool {
+    let header = sign.to_string().repeat(3);
     git::git_out(
         wt,
         &["show", "--format=", "--no-color", "--no-ext-diff", sha],
     )
     .map(|d| {
         d.lines()
-            .any(|l| l.starts_with('-') && !l.starts_with("---") && mentions(&l[1..], sym))
+            .any(|l| l.starts_with(sign) && !l.starts_with(&header) && mentions(&l[1..], sym))
     })
     .unwrap_or(false)
 }
@@ -206,13 +297,33 @@ pub fn diagnose(wt: &Path, excerpt: &str, upstream: Option<&str>) -> Vec<String>
         Err(_) => return out,
     };
     let below = format!("{head}^");
+    let twice = defined_twice(excerpt);
+    // Symbols the breaker removes that something still uses.
+    let mut missed: Vec<String> = Vec::new();
     for d in parse(excerpt) {
         let sym = &d.symbol;
+        if twice.contains(sym) {
+            let by = d
+                .file
+                .as_deref()
+                .and_then(|f| {
+                    let had = git::git_out(wt, &["show", &format!("{below}:{f}")]).ok()?;
+                    let line = had.lines().find(|l| mentions(l, sym))?.trim().to_string();
+                    crate::verdict::last_changed_at(wt, &below, f, &line)
+                })
+                .map(|s| format!(", from {}", describe(wt, &s)))
+                .unwrap_or_default();
+            out.push(format!(
+                "defines {sym} a second time: the tree has it already{by}"
+            ));
+            continue;
+        }
         if removes(wt, &head, sym) {
             let found = uses(wt, sym);
             if found.is_empty() {
                 continue;
             }
+            missed.push(sym.clone());
             out.push(format!(
                 "removes {sym}, still used in {} place(s):",
                 found.len()
@@ -256,7 +367,11 @@ pub fn diagnose(wt: &Path, excerpt: &str, upstream: Option<&str>) -> Vec<String>
         }
         if let Some(up) = upstream {
             let range = format!("{head}..{up}");
-            let fixes = fixes_of(wt, &range, &targets);
+            // One the tree carries already is named below, as the copy it is there.
+            let fixes: Vec<String> = fixes_of(wt, &range, &targets)
+                .into_iter()
+                .filter(|f| crate::survey::tree_copy(wt, &below, f).is_none())
+                .collect();
             if !fixes.is_empty() {
                 out.push("fix forward instead: upstream repairs the reverted commit in".into());
                 for f in fixes {
@@ -265,11 +380,20 @@ pub fn diagnose(wt: &Path, excerpt: &str, upstream: Option<&str>) -> Vec<String>
             }
         }
         let carried = fixes_of(wt, &below, &targets);
+        // Taking the fixes out as well helps only when one of them brought in a use that is left.
+        let helps = missed.is_empty()
+            || carried
+                .iter()
+                .any(|f| missed.iter().any(|sym| changes(wt, f, '+', sym)));
         if !carried.is_empty() {
-            out.push(
+            out.push(if helps {
                 "the tree carries fixes of the reverted commit; revert them with it (r on each):"
-                    .into(),
-            );
+                    .into()
+            } else {
+                "do not revert this commit: the use that is left is part of the tree's own code, \
+                 not of a commit that can be reverted with it. The tree carries its fixes:"
+                    .into()
+            });
             for f in carried {
                 out.push(format!("  {}", describe(wt, &f)));
             }
@@ -296,6 +420,20 @@ mod tests {
         assert_eq!(d[1].symbol, "FOO_BAR");
         assert_eq!(d[2].symbol, "qux");
         assert_eq!(d.len(), 3);
+    }
+
+    #[test]
+    fn names_what_an_error_is_about() {
+        let ex = "a.c:4:24: error: 'struct foo' has no member named 'bar'\n\
+                  a.c:5:1: error: no member named 'baz' in 'struct foo'\n\
+                  a.c:6:1: error: variable has incomplete type 'const struct qux'\n\
+                  a.c:7:1: error: \u{2018}lone\u{2019} undeclared (first use in this function)\n\
+                  a.c:8:1: note: 'other' declared here\n\
+                  a.c:9:10: fatal error: 'linux/new.h' file not found\n\
+                  a.c:9:10: fatal error: linux/gcc.h: No such file or directory";
+        assert_eq!(names(ex), ["bar", "baz", "qux", "lone"]);
+        assert_eq!(missing_headers(ex), ["linux/new.h", "linux/gcc.h"]);
+        assert_eq!(parse(ex)[2].symbol, "lone");
     }
 
     #[test]
@@ -373,5 +511,17 @@ mod tests {
             lines[at + 1].contains("spi: repair unregister"),
             "{lines:?}"
         );
+
+        // The tree carries a fix that did not bring in the vendor's use: reverting it as well
+        // would not help, and the diagnosis does not advise it.
+        git(d, &["checkout", "-q", "main"]);
+        git(d, &["reset", "-q", "--hard", &format!("{revert}^")]);
+        git(d, &["cherry-pick", "up"]);
+        git(d, &["revert", "--no-commit", &fix]);
+        git(d, &["commit", "-qm", &msg]);
+        let lines = diagnose(d, excerpt, Some("up")).join("\n");
+        assert!(lines.contains("do not revert this commit"), "{lines}");
+        assert!(lines.contains("spi: repair unregister"), "{lines}");
+        assert!(!lines.contains("r on each"), "{lines}");
     }
 }

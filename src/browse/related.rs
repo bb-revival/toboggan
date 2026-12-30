@@ -65,7 +65,9 @@ impl App {
         let row = &self.cat.rows[i];
         let sha = row.sha.clone();
         let mut cves: Vec<String> = row.cve_fixes.iter().map(|c| format!("fixes {c}")).collect();
-        cves.extend(row.cve_introduces.iter().map(|c| format!("introduces {c}")));
+        if row.introduces_cve() {
+            cves.extend(row.cve_introduces.iter().map(|c| format!("introduces {c}")));
+        }
         self.related = self.cat.related(i);
         // The commits its newest integrate diagnosis names (`why`): what still uses what a revert
         // removes, the upstream repairs to pick instead, the tree's fixes to revert with it.
@@ -117,7 +119,7 @@ impl App {
         }
         let n = lines.len();
         let title = format!(
-            " Around {}  (Enter go to / open / expand, Space mark, h or Esc close) ",
+            " Around {}  (Enter go to / open / expand, Space mark, Esc close) ",
             row.short()
         );
         self.rel = Some(RelState {
@@ -134,6 +136,7 @@ impl App {
             filtered: (0..n).collect(),
             cursor: cursor.min(n.saturating_sub(1)),
             query: String::new(),
+            typing: false,
             title: Some(title),
         });
     }
@@ -158,7 +161,10 @@ impl App {
                     self.land_on(i, msg);
                     self.mark_current(None);
                 } else {
-                    self.say("not read yet: Enter goes to it, then Space marks it", false);
+                    self.say(
+                        "not read yet: 'Enter' goes to it, then 'Space' marks it",
+                        false,
+                    );
                 }
             }
             RelLine::Report(k) if enter => {
@@ -167,12 +173,10 @@ impl App {
                 };
                 self.picker = None;
                 let (view, _) = style_log(&e.body());
-                let title = format!(
-                    " report  (h to the list, h again back to the popup)  {} ",
-                    e.label()
-                );
+                let title = format!(" report  ('Esc' back to the popup)  {} ", e.label());
                 self.doc = Some((title, view));
                 self.back_to_related = Some(at);
+                self.back_to_reports = None;
                 self.vscroll = 0;
                 self.hscroll = 0;
                 self.focus = Focus::Diff;
@@ -201,7 +205,7 @@ impl App {
             )),
             Some(RelLine::Cve(c)) => Line::from(format!("  {c}")),
             Some(RelLine::ShowAll(n)) => Line::from(Span::styled(
-                format!("▶ show all {n} in the list (this one and every commit below; x clears)"),
+                format!("▶ show all {n} in the list (this one and every commit below; 'x' clears)"),
                 Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             )),
             Some(RelLine::Commit(k)) => match self.related.get(*k) {
@@ -344,7 +348,9 @@ impl App {
             String::new()
         };
         self.say(
-            format!("showing {n} related commit(s){note}: Space marks, x shows everything again"),
+            format!(
+                "showing {n} related commit(s){note}: 'Space' marks, 'x' shows everything again"
+            ),
             false,
         );
     }

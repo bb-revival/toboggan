@@ -48,6 +48,7 @@ fn export_to(repo: &Path, base: &str, picks: &[&str], out: &Path, branch: &str) 
         out_dir: out.to_path_buf(),
         independent: false,
         cves: None,
+        may_reopen: Default::default(),
         branch: Some(branch.to_string()),
     };
     export::run(&cfg).unwrap();
@@ -111,6 +112,7 @@ fn cfg(fx: &Fx, branches: &[&str], into: &str) -> Config {
         keep_going: false,
         records_dir: None,
         skip: Default::default(),
+        notes: Vec::new(),
     }
 }
 
@@ -484,6 +486,7 @@ fn a_revert_of_a_commit_the_result_carries_is_replayed() {
         out_dir: fx.tmp.path().join("r"),
         independent: false,
         cves: None,
+        may_reopen: Default::default(),
         branch: Some("toboggan/r".into()),
     };
     let e = export::run(&cfg_r).unwrap();
@@ -499,4 +502,76 @@ fn a_revert_of_a_commit_the_result_carries_is_replayed() {
         &["log", "--format=%s", &format!("{first}..toboggan/squish-2")],
     );
     assert!(log.contains("Revert \"fix 0\""), "{log}");
+}
+
+/// Two batches made at different times, each with reverts of tree commits: together they run from the
+/// base back to the oldest commit reverted, and only then the picks. A revert of a commit a batch
+/// picks stays after that pick.
+#[test]
+fn reverts_of_all_batches_run_from_the_base_back_to_the_oldest() {
+    let fx = fixture();
+    let t: Vec<String> = (0..4)
+        .map(|i| {
+            commit(
+                &fx.repo,
+                &format!("t{i}.c"),
+                "t\n",
+                &format!("tree change {i}"),
+            )
+        })
+        .collect();
+    let batch = |name: &str, base: &str, items: &[(&str, Direction)]| {
+        export::run(&export::Config {
+            repo: fx.repo.clone(),
+            base: base.into(),
+            items: items
+                .iter()
+                .map(|(s, d)| Item {
+                    sha: s.to_string(),
+                    direction: *d,
+                    note: None,
+                })
+                .collect(),
+            out_dir: fx.tmp.path().join(name),
+            independent: false,
+            cves: None,
+            may_reopen: Default::default(),
+            branch: Some(format!("toboggan/{name}")),
+        })
+        .unwrap();
+    };
+    use Direction::{Pick, Revert};
+    batch(
+        "m1",
+        "work",
+        &[(&t[0], Revert), (&t[2], Revert), (&fx.u[0], Pick)],
+    );
+    batch(
+        "m2",
+        "work",
+        &[(&t[1], Revert), (&t[3], Revert), (&fx.u[1], Pick)],
+    );
+    // A third batch, made on the first, takes its pick out again.
+    batch("m3", "toboggan/m1", &[(&fx.u[0], Revert)]);
+    let mut c = cfg(
+        &fx,
+        &["toboggan/m1", "toboggan/m2", "toboggan/m3"],
+        "toboggan/new",
+    );
+    c.keep_going = true;
+    let out = squish::run(&c).unwrap();
+    let order: Vec<&str> = out.plan.items.iter().map(|i| i.subject.as_str()).collect();
+    assert_eq!(
+        order,
+        [
+            "Revert \"tree change 3\"",
+            "Revert \"tree change 2\"",
+            "Revert \"tree change 1\"",
+            "Revert \"tree change 0\"",
+            "fix 0",
+            "fix 1",
+            "Revert \"fix 0\"",
+        ]
+    );
+    assert!(out.dropped.is_empty(), "{}", squish::render(&out));
 }

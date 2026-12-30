@@ -73,7 +73,7 @@ Values outside -20..19 are ignored; a negative value needs `CAP_SYS_NICE`.
 | `BKT_CONFIG` | | user settings file | settings file to read; `none` for none |
 | `BKT_REPO` | `--repo` | `.` | kernel repository |
 | `BKT_BASE` | `--base` | `HEAD` | base revision (`merge --base`: the base the branch was tested on; no default) |
-| `BKT_UPSTREAM` | `--upstream` | `android12-5.10` | upstream tip |
+| `BKT_UPSTREAM` | `--upstream` | `android12-5.10` | upstream tip: a branch, by its full name (`aosp/android12-5.10-lts`) or without the remote when only one matches. The browser opens on the one last chosen with `Tab` until this setting changes; `--upstream` wins over both |
 | `BKT_UPSTREAM_URL` | | `https://android.googlesource.com/kernel/common/+/{sha}` | web link for an upstream commit in merge messages |
 | `BKT_BUILD_CMD` | `--build-cmd` | | build command (required by `run`, `integrate`, `secure`) |
 | `BKT_BUILD_DIR` | `--build-dir` | the work tree | directory the build command runs in |
@@ -87,14 +87,17 @@ Values outside -20..19 are ignored; a negative value needs `CAP_SYS_NICE`.
 | `BKT_DISK_MIN` | `--disk-min` | | free-space floor for the worker |
 | `BKT_NO_FIRST_SCAN` | `--no-first-scan` | | skip the worker's first scan |
 | `BKT_VULNS_PULL` | `--vulns-pull` | 21600 s | vulns pull interval while idle |
+| `BKT_UPSTREAM_FETCH` | `secure --upstream-fetch` | 21600 s | how often the browser and the worker fetch the upstream branch from its remote (0: never). Only that branch is fetched; a local branch tracking it is fast-forwarded, unless it is checked out or holds commits of its own |
 | `BKT_START_FILTER` | `--start-filter` | `compiled` | the browser's opening view |
 | `BKT_DETACH` | | `auto` | how the worker detaches: `systemd`, `plain`, `auto` |
 | `BKT_BATCH` | | 25 | commits per integrate batch ([batches.md](batches.md)) |
 | `BKT_CANDIDATES` | | 50 | apply-checked build candidates the worker keeps per base |
 | `BKT_FAIL_STREAK` | | 5 | background build failures in a row before the worker stops building on a base |
-| `BKT_REFERENCE` | | | reference trees: `name=<ref>` or `name=<url>#<branch>`, space-separated; URL entries are fetched blob-less by `toboggan refs --fetch` ([reference trees](../README.md#apply-verdicts-and-remembered-breaks)) |
+| `BKT_REFERENCE` | | | reference trees: `name=<ref>` or `name=<url>#<branch>`, `:<folder>` behind either when the kernel is in a folder, space-separated; URL entries are fetched blob-less by `toboggan refs --fetch` ([reference trees](../README.md#apply-verdicts-and-remembered-breaks)) |
+| `BKT_SUSFS_DIR` | `--susfs-dir` | | checkout of susfs4ksu whose kernel patch `toboggan susfs` fits to the tree, and `pull` to a release it built ([susfs.md](susfs.md)) |
 | `BKT_RETRY_KNOWN` | | false | `true`: build commits again although a break is remembered for them ([apply verdicts](../README.md#apply-verdicts-and-remembered-breaks)) |
 | `BKT_EVENTS` | | | where a command writes its JSON event stream: `-`, `fd:N`, a path ([events.md](events.md)) |
+| `BKT_JOB_LOG` | | | set by whatever starts a sweep or squish as a job: the file its output goes to, kept as its report when it ends ([events.md](events.md)) |
 | `BKT_WORKTREE` | `build-safe --own-worktree` | | (set by toboggan for every build) |
 
 Exported to every build command by `build::env()`:

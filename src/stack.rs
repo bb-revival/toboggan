@@ -19,6 +19,8 @@ use crate::verdict::{self, Examination};
 #[derive(Debug, Clone)]
 pub struct Applied {
     pub source: String,
+    /// Whether the source was picked or reverted.
+    pub way: Direction,
     pub head: String,
 }
 
@@ -158,20 +160,51 @@ pub enum End {
 /// message naming the tree. Every pick runs with rerere on (`git::RERERE`), so a conflict resolved
 /// once with `toboggan resolve` applies from then on (`Step::Recorded`).
 pub fn apply(wt: &Path, stack: &mut Vec<Applied>, sha: &str, msg: &str) -> Result<Step> {
+    apply_as(wt, stack, sha, Direction::Pick, msg, Memory::Use)
+}
+
+/// Whether `apply_as` leaves out a change whose break is remembered and known to hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Memory {
+    Use,
+    /// Apply it all the same, to be built again.
+    Ignore,
+}
+
+/// `apply` for a pick or a revert. A revert that conflicts is reported as it is: the examination,
+/// the whitespace pass and the reference trees look for a change to bring in, not to take out.
+pub fn apply_as(
+    wt: &Path,
+    stack: &mut Vec<Applied>,
+    sha: &str,
+    way: Direction,
+    msg: &str,
+    memory: Memory,
+) -> Result<Step> {
     let head = git::worktree_head(wt)?;
     // Another copy of the same mainline commit already below: applying this one would duplicate
     // the change (it may even apply cleanly and then fail to build).
-    if let Some((tree, origin)) = crate::survey::carried_in(wt, &head, sha) {
-        return Ok(Step::Included(verdict::same_origin(wt, &tree, &origin)));
+    if way == Direction::Pick {
+        if let Some((tree, origin)) = crate::survey::carried_in(wt, &head, sha) {
+            return Ok(Step::Included(verdict::same_origin(wt, &tree, &origin)));
+        }
     }
-    if let Some(entry) = memo::recall(wt, sha, &head) {
-        return Ok(Step::Known(entry));
+    if memory == Memory::Use {
+        if let Some(entry) = memo::recall(wt, sha, way, &head) {
+            if way == Direction::Pick {
+                if let Some(e) = verdict::carried_already(wt, sha, &entry.excerpt) {
+                    return Ok(Step::Included(e));
+                }
+            }
+            return Ok(Step::Known(entry));
+        }
     }
-    let (step, replayed) = git::stack_commit_with(wt, sha, Direction::Pick, msg, &[])?;
+    let (step, replayed) = git::stack_commit_with(wt, sha, way, msg, &[])?;
     Ok(match step {
         StackStep::Committed => {
             stack.push(Applied {
                 source: sha.to_string(),
+                way,
                 head: git::worktree_head(wt)?,
             });
             if replayed {
@@ -181,6 +214,9 @@ pub fn apply(wt: &Path, stack: &mut Vec<Applied>, sha: &str, msg: &str) -> Resul
             }
         }
         StackStep::Empty => Step::Empty,
+        StackStep::Conflict { files } if way == Direction::Revert => {
+            Step::Conflict { files, exam: None }
+        }
         StackStep::Conflict { files } => {
             let mut exam = verdict::examine(wt, sha, None).ok();
             if let Some(e) = exam.take_if(|e| e.verdict.is_included()) {
@@ -197,6 +233,7 @@ pub fn apply(wt: &Path, stack: &mut Vec<Applied>, sha: &str, msg: &str) -> Resul
                 StackStep::Committed => {
                     stack.push(Applied {
                         source: sha.to_string(),
+                        way,
                         head: git::worktree_head(wt)?,
                     });
                     return Ok(Step::Fuzzy { exam });
@@ -212,7 +249,7 @@ pub fn apply(wt: &Path, stack: &mut Vec<Applied>, sha: &str, msg: &str) -> Resul
                 if hit.found == crate::reference::Found::Reverted || hit.sha == sha {
                     continue;
                 }
-                let Ok(patch) = crate::reference::patch(wt, &hit.sha) else {
+                let Ok(patch) = crate::reference::patch(wt, &hit) else {
                     continue;
                 };
                 let note = format!(
@@ -223,6 +260,7 @@ pub fn apply(wt: &Path, stack: &mut Vec<Applied>, sha: &str, msg: &str) -> Resul
                 if git::stack_commit_patch(wt, &patch, sha, &note)? {
                     stack.push(Applied {
                         source: sha.to_string(),
+                        way,
                         head: git::worktree_head(wt)?,
                     });
                     return Ok(Step::Resolved { hit, exam });
@@ -271,7 +309,8 @@ pub fn find_breaker(
 /// keeps at most `excerpt_lines` lines. `message(sha)` gives the commit message to re-apply `sha`
 /// with; `left(sha, how)` reports each commit that left the stack. The work tree ends at the top
 /// of what is left (`base` when nothing is). Each breaker is remembered (`memo::remember`) with the
-/// blobs of its files just below it, so a later stack drops it without building.
+/// blobs of its files just below it, so a later stack drops it without building; once the stack
+/// builds, the breaks remembered for what is on it are forgotten (`memo::forget`).
 pub fn build_dropping_breakers(
     wt: &Path,
     base: &str,
@@ -289,7 +328,11 @@ pub fn build_dropping_breakers(
         let head = top.head.clone();
         git::reset_to(wt, &head)?;
         let full = match build(&head, Probe::Whole { n: stack.len() })? {
-            (BuildOutcome::Ok, _) => return Ok(End::Built),
+            (BuildOutcome::Ok, _) => {
+                // A store that cannot be written costs only a bisection on a later run.
+                let _ = memo::forget(wt, stack.iter().map(|a| (a.source.as_str(), a.way)));
+                return Ok(End::Built);
+            }
             (BuildOutcome::Failed { code }, log) => (code, log),
             (other, _) => return Ok(End::Stopped(other)),
         };
@@ -297,7 +340,11 @@ pub fn build_dropping_breakers(
             Search::Breaker { index, code, log } => (index, code, log),
             Search::Stopped(other) => return Ok(End::Stopped(other)),
         };
-        let breaker = stack[k].source.clone();
+        let Applied {
+            source: breaker,
+            way,
+            ..
+        } = stack[k].clone();
         let excerpt = crate::build::error_excerpt(&log, excerpt_lines);
         let before = if k == 0 {
             base.to_string()
@@ -308,27 +355,42 @@ pub fn build_dropping_breakers(
         git::reset_to(wt, &stack[k].head)?;
         let upstream = crate::config::get(crate::config::key::UPSTREAM)
             .unwrap_or_else(|| crate::config::default::UPSTREAM.to_string());
-        let upstream = git::resolve(wt, &upstream).ok();
+        let upstream = git::resolve_upstream(wt, &upstream)
+            .ok()
+            .map(|(_, sha)| sha);
         let why = crate::diagnose::diagnose(wt, &excerpt, upstream.as_deref());
         // A store that cannot be written costs only the saving on a later run.
-        let _ = memo::remember(wt, &breaker, &before, code, &excerpt, &log, &why);
+        let _ = memo::remember(wt, &breaker, way, &before, code, &excerpt, &log, &why);
+        // Something defined twice: the tree may have the whole change already, in a shape git does
+        // not recognise. Nothing is missing then, and the commit is not a breaker.
+        git::reset_to(wt, &before)?;
+        let carried = match way {
+            Direction::Pick => verdict::carried_already(wt, &breaker, &excerpt),
+            Direction::Revert => None,
+        };
         left(
             &breaker,
-            Left::Dropped(Reason::Breaks {
-                code,
-                excerpt,
-                log,
-                why,
-            }),
+            match carried {
+                Some(exam) => Left::Included(exam),
+                None => Left::Dropped(Reason::Breaks {
+                    code,
+                    excerpt,
+                    log,
+                    why,
+                }),
+            },
         )?;
         // Apply what was above the breaker again onto the prefix below it.
-        let above: Vec<String> = stack[k + 1..].iter().map(|a| a.source.clone()).collect();
+        let above: Vec<Applied> = stack.split_off(k + 1);
         stack.truncate(k);
         let restart = stack.last().map_or(base.to_string(), |a| a.head.clone());
         git::reset_to(wt, &restart)?;
-        for sha in above {
+        for Applied {
+            source: sha, way, ..
+        } in above
+        {
             let msg = message(&sha)?;
-            if let Some(how) = apply(wt, stack, &sha, &msg)?.left() {
+            if let Some(how) = apply_as(wt, stack, &sha, way, &msg, Memory::Use)?.left() {
                 left(&sha, how)?;
             }
         }
@@ -365,6 +427,7 @@ mod tests {
             run(&["commit", "-qam", &format!("c{i}")]);
             stack.push(Applied {
                 source: format!("c{i}"),
+                way: Direction::Pick,
                 head: run(&["rev-parse", "HEAD"]),
             });
         }
@@ -479,5 +542,69 @@ mod tests {
         }
         assert!(again.is_empty());
         assert_eq!(apply(wt, &mut again, &good, "m").unwrap(), Step::Committed);
+    }
+
+    #[test]
+    fn a_breaker_the_tree_has_already_is_not_a_breaker() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(wt)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@e"]);
+        run(&["config", "user.name", "t"]);
+        let pad = |n: usize| -> String { (0..9).map(|i| format!("int pad{n}{i};\n")).collect() };
+        let new =
+            "int cache_up(void)\n{\n\tslab = create_the_cache();\n\treturn slab ? 0 : 1;\n}\n";
+        let write = |a: &str, b: &str| {
+            std::fs::write(wt.join("a.c"), format!("{}{a}{}{b}", pad(1), pad(2))).unwrap();
+        };
+        write("", "");
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        run(&["checkout", "-qb", "side"]);
+        write(new, "");
+        run(&["commit", "-qam", "fix"]);
+        let fix = run(&["rev-parse", "HEAD"]);
+        run(&["checkout", "-q", "main"]);
+        write("", new);
+        run(&["commit", "-qam", "vendor drop"]);
+        let base = run(&["rev-parse", "HEAD"]);
+
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("b.log");
+        std::fs::write(&log, "a.c:25:5: error: redefinition of 'cache_up'\n").unwrap();
+        let mut stack = Vec::new();
+        assert_eq!(apply(wt, &mut stack, &fix, "m").unwrap(), Step::Committed);
+        let mut left_out = Vec::new();
+        let end = build_dropping_breakers(
+            wt,
+            &base,
+            &mut stack,
+            5,
+            |_, _| Ok((BuildOutcome::Failed { code: 2 }, log.clone())),
+            |_| Ok("m".to_string()),
+            |_, how| {
+                left_out.push(how);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(end, End::Built);
+        assert!(matches!(left_out[..], [Left::Included(_)]), "{left_out:?}");
+        // The next stack knows without building.
+        git::reset_to(wt, &base).unwrap();
+        assert!(matches!(
+            apply(wt, &mut stack, &fix, "m").unwrap(),
+            Step::Included(_)
+        ));
     }
 }

@@ -54,12 +54,20 @@ enum Command {
     /// CVE triage of the tree: every CVE an in-tree commit introduces, worst first (to revert, open with
     /// a fix upstream, patched), and the fixes on offer upstream.
     Cves(CvesArgs),
+    /// Plan the move to a point release of the upstream: where the tree's code really stands, which
+    /// upstream commits below that point it lacks, and what a merge of the release would conflict in.
+    /// Nothing is changed.
+    PointRelease(PointReleaseArgs),
+    /// Fit the SUSFS kernel patch to the tree (docs/verbs.md, SUSFS): which hunks do not apply,
+    /// where their lines belong and why, and the small patches that put them there after the published
+    /// one. The tree is not changed.
+    Susfs(SusfsArgs),
     /// List the upstream commits that the toboggan/* side branches carry and the checked-out branch
     /// does not hold yet, as a candidate list: `run --candidates <file> --redo` sweeps them again,
     /// `export --list <file>` rebuilds the stack (reverts included).
     Pending(PendingArgs),
     /// The state of the work: what the checked-out branch carries since --base, the toboggan/*
-    /// branches waiting to be merged (unmerged commits, whether they were built on HEAD, their last
+    /// branches waiting to be merged (unmerged commits, whether they are built, their last
     /// outcome), the attic, the newest reports and free disk. The browser shows the same with V.
     Overview(OverviewArgs),
     /// Flatten several side branches (by default every toboggan/* branch) into one new branch on
@@ -71,6 +79,24 @@ enum Command {
     /// --untested, a detached HEAD and an operation in progress; carries uncommitted edits over;
     /// retires what the checked-out branch then holds; never pushes.
     Merge(MergeArgs),
+    /// Take commits fetched with git into the work branch: they are built by themselves, then with
+    /// everything integrated and staged replayed on top, and only when that builds does the work
+    /// branch move onto them (docs/verbs.md, Pull). Never fetches and never pushes; on any failure
+    /// the branch, the batches and the old result stay as they were.
+    Pull(PullArgs),
+    /// Take back the last merge: the checked-out branch returns to the commit before it and the
+    /// batches the merge retired are live again. Only for a merge the tool made that is the
+    /// branch's newest commit and is not pushed; uncommitted edits are kept.
+    Undo(UndoArgs),
+    /// Bring branches back from the attic (`toboggan overview` lists them).
+    Restore(RestoreArgs),
+    /// Take commits out of the stack after they were exported or integrated (docs/verbs.md, Leave
+    /// out): the next squish, integrate, merge or pull replays everything without them. No branch
+    /// is rewritten; a built result that holds them has to be integrated again before it can be
+    /// merged. Without commits, lists what is left out.
+    LeaveOut(LeaveOutArgs),
+    /// Take left-out commits into the stack again.
+    PutBack(PutBackArgs),
     /// Explain why a commit does not cherry-pick: each hunk checked on its own as present, moved,
     /// applying or conflicting, the tree commit that last changed each conflicting hunk's lines,
     /// and the verdict (included, partly carried, superseded, conflict). Read-only.
@@ -102,6 +128,10 @@ enum Command {
     /// Query or steer the running secure worker over its control socket: `status` (prints its
     /// status as JSON), `pause`, `resume`, `stop`. Exit 1 when no worker answers.
     Worker(WorkerArgs),
+    /// Restart the running toboggan processes that were started from an older build of this binary
+    /// (`toboggan self-update` does this after building). The secure worker and sweeps resume where
+    /// they were; an open browser restarts, keeping its marks, once its list is in front.
+    Restart,
 }
 
 #[derive(Args)]
@@ -180,6 +210,9 @@ struct MergeArgs {
     #[command(flatten)]
     repo: crate::config::RepoOpts,
 
+    #[command(flatten)]
+    vulns: crate::config::VulnsOpts,
+
     /// The side branch to merge (for example toboggan/20261202-120000).
     branch: String,
 
@@ -190,6 +223,86 @@ struct MergeArgs {
 }
 
 #[derive(Args)]
+struct PullArgs {
+    /// The fetched branch (origin/<branch>). Default: the work branch's upstream, else the one
+    /// remote branch of the same name.
+    from: Option<String>,
+
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+
+    #[command(flatten)]
+    build: crate::config::BuildOpts,
+
+    #[command(flatten)]
+    vulns: crate::config::VulnsOpts,
+
+    #[command(flatten)]
+    susfs: crate::config::SusfsOpts,
+
+    /// Show what is fetched and what would be stacked on it; build and write nothing.
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+
+    /// The result branch to write (the browser names it, to follow its logs).
+    #[arg(long, hide = true)]
+    into: Option<String>,
+
+    /// The results file whose verdicts are carried over (the browser's joined run).
+    #[arg(long, hide = true)]
+    verdicts: Option<PathBuf>,
+
+    /// Build timeout in seconds.
+    #[arg(long, default_value_t = 1800)]
+    timeout: u64,
+
+    /// Maximum lines kept from a failing build log in the report.
+    #[arg(long, default_value_t = 20)]
+    excerpt_lines: usize,
+}
+
+#[derive(Args)]
+struct UndoArgs {
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+}
+
+#[derive(Args)]
+struct LeaveOutArgs {
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+
+    /// The commits: as they are on a toboggan/* branch, or the upstream commits they were picked
+    /// from.
+    commits: Vec<String>,
+}
+
+#[derive(Args)]
+struct PutBackArgs {
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+
+    /// The commits, named as for `leave-out`.
+    #[arg(required_unless_present = "all")]
+    commits: Vec<String>,
+
+    /// Everything that is left out.
+    #[arg(long, conflicts_with = "commits")]
+    all: bool,
+}
+
+#[derive(Args)]
+struct RestoreArgs {
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+
+    /// The branches (toboggan/<name>) or attic refs to bring back. A branch retired more than once
+    /// comes back as it was last.
+    #[arg(required = true)]
+    names: Vec<String>,
+}
+
+#[derive(Args)]
 struct SquishArgs {
     /// Branches to squish, in layer order (left to right). Default: every toboggan/* branch.
     branches: Vec<String>,
@@ -197,11 +310,14 @@ struct SquishArgs {
     #[command(flatten)]
     repo: crate::config::RepoOpts,
 
+    #[command(flatten)]
+    vulns: crate::config::VulnsOpts,
+
     /// The new branch to write (must not exist).
     #[arg(long)]
     into: String,
 
-    /// Base the new branch starts from. Default: the checked-out branch.
+    /// Base the new branch starts from. Default: the work branch (docs/verbs.md, Terms).
     #[arg(long, default_value = "HEAD")]
     base: String,
 
@@ -211,7 +327,7 @@ struct SquishArgs {
     right_to_left: bool,
 
     /// A branch carrying more commits than this that the base lacks is excluded.
-    #[arg(long, default_value_t = 1000)]
+    #[arg(long, default_value_t = squish::MAX_UNIQUE)]
     max_unique: usize,
 
     /// Squish excluded (divergent) branches too.
@@ -341,6 +457,11 @@ struct ExportArgs {
 
     #[command(flatten)]
     vulns: crate::config::VulnsOpts,
+
+    /// Carry the changes that take the fix of a CVE out of the tree as well: its revert, or the pick of
+    /// an upstream revert of it. Without it they are named and not made (docs/verbs.md R1, R5).
+    #[arg(long)]
+    reopen: bool,
 }
 
 #[derive(Args)]
@@ -400,6 +521,11 @@ struct RunArgs {
     /// warning instead of failing the run. Used by the browser for the run's own compiled.txt.
     #[arg(long, hide = true)]
     compiled_set_optional: bool,
+
+    /// A file that marks this sweep as not completed; removed once it completes. Used by the
+    /// browser for a config-change sweep, which resumes while the file exists.
+    #[arg(long, hide = true)]
+    pending_marker: Option<PathBuf>,
 
     /// Path prefixes (comma-separated, repeatable) whose candidates are classified irrelevant when every
     /// changed path lies under one. For tree regions the build does not enforce, e.g. android/abi_gki_.
@@ -501,6 +627,11 @@ struct SecureArgs {
     #[command(flatten)]
     repo: crate::config::RepoOpts,
 
+    /// Make what the worker has secured a batch (toboggan/secure-<stamp>) for squish, integrate and
+    /// merge, and exit; no worker is started and a running one goes on.
+    #[arg(long)]
+    stage: bool,
+
     #[command(flatten)]
     base: crate::config::BaseOpts,
 
@@ -547,10 +678,14 @@ struct SecureArgs {
     #[arg(long, env = crate::config::key::NO_FIRST_SCAN)]
     no_first_scan: bool,
 
-    /// Seconds between pulls of the vulns repository while idle (0: never pull). The kernel
-    /// repository is never fetched.
+    /// Seconds between pulls of the vulns repository while idle (0: never pull).
     #[arg(long, env = crate::config::key::VULNS_PULL, default_value_t = crate::secure::DEFAULT_VULNS_PULL.as_secs())]
     vulns_pull: u64,
+
+    /// Seconds between fetches of the upstream branch from its remote (0: never fetch). No other
+    /// branch of the kernel repository is fetched.
+    #[arg(long, env = crate::config::key::UPSTREAM_FETCH, default_value_t = crate::fetch::DEFAULT_EVERY.as_secs())]
+    upstream_fetch: u64,
 }
 
 #[derive(Args)]
@@ -655,6 +790,111 @@ struct CvesArgs {
     /// History commits below the base to examine for introducers (newest first).
     #[arg(long, default_value_t = 5000)]
     history: usize,
+
+    /// Judge by the code instead of the history: compare the published fix of every CVE with the
+    /// files as they stand in the base. Nothing is built or checked out.
+    #[arg(long)]
+    code: bool,
+}
+
+#[derive(Args)]
+struct SusfsArgs {
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+
+    #[command(flatten)]
+    susfs: crate::config::SusfsOpts,
+
+    /// The tree to fit it to: any revision, or the version of a release merged by toboggan
+    /// (5.10.276).
+    #[arg(default_value = "HEAD")]
+    tree: String,
+
+    /// Where the patches go. A directory of their own in the git directory when omitted.
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// Show the result without writing the patches, and list what is left to decide instead of
+    /// asking.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct PointReleaseArgs {
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+
+    #[command(flatten)]
+    base: crate::config::BaseOpts,
+
+    #[command(flatten)]
+    upstream: crate::config::UpstreamOpts,
+
+    /// The release to move to: a version (5.10.276), or any revision of the upstream. Its tip when
+    /// omitted.
+    #[arg(long)]
+    to: Option<String>,
+
+    #[command(flatten)]
+    compiled: crate::config::CompiledOpts,
+
+    /// Write the upstream commits the tree lacks to this file, as `export --list` reads them.
+    #[arg(long)]
+    lacking: Option<PathBuf>,
+
+    #[command(flatten)]
+    vulns: crate::config::VulnsOpts,
+
+    /// List the releases above the tree instead: what each leaves to decide and the CVEs it closes.
+    #[arg(long, conflicts_with_all = ["lacking", "merge", "to", "with"])]
+    list: bool,
+
+    /// Make the merge of the release `--to` names and keep it for `toboggan pull`. Conflicts are
+    /// decided on the resolve screen. No branch moves.
+    #[arg(long, requires = "to", conflicts_with = "lacking")]
+    merge: bool,
+
+    /// With --merge: make the merge anew where one is kept, and ask again for everything that was
+    /// picked by hand before.
+    #[arg(long, requires = "merge")]
+    afresh: bool,
+
+    /// With --merge: take back in the commits this tree reverted and the release builds on.
+    #[arg(long, requires = "merge")]
+    take_in: bool,
+
+    /// With --merge: leave such reverts, and decide the places they are in on the resolve screen.
+    #[arg(long, requires = "merge", conflicts_with = "take_in")]
+    keep_reverts: bool,
+
+    /// Show what the rules decide in the merge of the release `--to` names, each place with its
+    /// reason and lines, and what is left. Nothing is merged.
+    #[arg(long, requires = "to", conflicts_with_all = ["lacking", "merge", "with"])]
+    pub rules: bool,
+
+    /// Mend what a rule can in the kept merge of the release `--to` names, from the log of a build
+    /// of it that failed. `toboggan pull` does this by itself.
+    #[arg(long, value_name = "LOG", requires = "to",
+          conflicts_with_all = ["lacking", "merge", "rules", "with"])]
+    mend: Option<PathBuf>,
+
+    /// Decide again what was decided by hand in the newest release merge of the work branch: the
+    /// places the check doubts, or all of them when it doubts none. The new picks become a commit on
+    /// top of the branch, kept for `toboggan pull`; no branch moves.
+    #[arg(long, conflicts_with_all = ["list", "merge", "rules", "mend", "with", "lacking", "to"])]
+    redo: bool,
+
+    /// Check what was decided by hand in the newest release merge of the work branch: what each
+    /// pick lost, and whether the other side would have been the better one. Nothing is changed.
+    #[arg(long, conflicts_with_all = ["list", "merge", "rules", "mend", "with", "lacking", "to",
+          "redo"])]
+    picks: bool,
+
+    /// Keep this commit, made on top of the merge (the fixes its build needs), as the merge of the
+    /// release `--to` names.
+    #[arg(long, requires = "to", conflicts_with_all = ["lacking", "merge"])]
+    with: Option<String>,
 }
 
 #[derive(Args)]
@@ -747,6 +987,7 @@ pub fn main() -> Result<()> {
     use crate::events::{self, Outcome};
     use clap::{CommandFactory, FromArgMatches};
     crate::config::load();
+    crate::restart::init();
     let matches = Cli::command()
         .after_help(crate::config::env_help())
         .get_matches();
@@ -778,10 +1019,17 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::Integrate(a)) => integrate_cmd(a),
         Some(Command::Export(a)) => export_cmd(a),
         Some(Command::Cves(a)) => cves_cmd(a),
+        Some(Command::PointRelease(a)) => point_release_cmd(a),
+        Some(Command::Susfs(a)) => susfs_cmd(a),
         Some(Command::Pending(a)) => pending_cmd(a),
         Some(Command::Overview(a)) => overview_cmd(a),
         Some(Command::Squish(a)) => squish_cmd(a),
         Some(Command::Merge(a)) => merge_cmd(a),
+        Some(Command::Pull(a)) => pull_cmd(a),
+        Some(Command::Undo(a)) => undo_cmd(a),
+        Some(Command::Restore(a)) => restore_cmd(a),
+        Some(Command::LeaveOut(a)) => leave_out_cmd(a),
+        Some(Command::PutBack(a)) => put_back_cmd(a),
         Some(Command::Verdict(a)) => verdict_cmd(a),
         Some(Command::Refs(a)) => refs_cmd(a),
         Some(Command::Resolve(a)) => resolve_cmd(a),
@@ -792,6 +1040,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string(&reply.status)?);
             Ok(())
         }
+        Some(Command::Restart) => crate::restart::restart_all(),
         Some(Command::Reset(a)) => crate::reset::run(&crate::reset::Options {
             repo: a.repo.resolve()?,
             dry_run: a.dry_run,
@@ -806,14 +1055,32 @@ fn parse_disk_min(s: &str) -> std::result::Result<u64, String> {
 
 fn secure_cmd(a: SecureArgs) -> Result<()> {
     use crate::config::{self, Role};
+    if a.stage {
+        let (branch, n) = crate::secure::stage(&a.repo.resolve()?)?;
+        println!("{branch}: {n} commit(s) staged from the secure stack");
+        return Ok(());
+    }
     config::set_role(Role::Background);
     if let Some(n) = a.cores.filter(|&n| n > 0) {
         config::set_cores(Role::Background, n);
     }
     let repo = a.repo.resolve()?;
+    let mut base = a.base.base;
+    if let Some(r) = crate::restart::resumed() {
+        // The base has moved on with the followed ref; without one it is the base as it was.
+        if let Some(now) = a.follow.clone().or_else(|| r.base.clone()) {
+            base = now;
+        }
+        if r.paused {
+            crate::build::pause();
+        }
+    }
+    let base =
+        crate::work::resolve(&repo, &base).with_context(|| format!("resolving base {base}"))?;
+    crate::restart::allow(true);
     let cfg = crate::secure::Config {
         repo,
-        base_rev: a.base.base,
+        base_rev: base.clone(),
         upstream: a.upstream.upstream,
         vulns_dir: absolute(&a.vulns.require()?)?,
         compiled_set: a
@@ -832,8 +1099,10 @@ fn secure_cmd(a: SecureArgs) -> Result<()> {
         first_scan: !a.no_first_scan,
         disk_min: a.disk_min.filter(|&b| b > 0),
         vulns_pull: Duration::from_secs(a.vulns_pull),
+        upstream_fetch: Duration::from_secs(a.upstream_fetch),
     };
-    crate::secure::run(&cfg)
+    crate::secure::run(&cfg)?;
+    crate::restart::exec_if_stopped(&base)
 }
 
 /// The `secure` arguments the browser and `-d` start the worker with.
@@ -889,9 +1158,25 @@ fn follow_ref(base: &str, on_chain: bool) -> Option<String> {
 fn squish_cmd(a: SquishArgs) -> Result<()> {
     let repo = a.repo.resolve()?;
     let repo_for_skip = repo.clone();
-    let cfg = squish::Config {
+    // An integrate leaves per-commit records and has its report beside them; the preview's squish
+    // has neither.
+    let (kind, report) = match &a.records {
+        Some(d) => ("integrate", d.join("report.txt")),
+        None => ("squish", squish::preview_report(&repo)?),
+    };
+    crate::job::begin(crate::job::Job {
+        repo: repo.clone(),
+        kind,
+        report,
+        marker: None,
+    });
+    let mut cfg = squish::Config {
+        base: if a.base == "HEAD" {
+            crate::work::rev(&repo)
+        } else {
+            a.base
+        },
         repo,
-        base: a.base,
         branches: a.branches,
         into: a.into,
         order: if a.right_to_left {
@@ -916,6 +1201,7 @@ fn squish_cmd(a: SquishArgs) -> Result<()> {
         } else {
             Default::default()
         },
+        notes: Vec::new(),
     };
     if a.dry_run {
         print!("{}", squish::render_plan(&squish::plan(&cfg)?));
@@ -925,12 +1211,18 @@ fn squish_cmd(a: SquishArgs) -> Result<()> {
         );
         return Ok(());
     }
+    cfg.notes = guard_reopened(&cfg.repo, &a.vulns)?;
     let out = squish::run(&cfg)?;
     print!(
         "
 {}",
         squish::render(&out)
     );
+    if cfg.keep_going {
+        for b in squish::retire_replaced(&cfg.repo, &out)? {
+            println!("squish: {b} replaced, retired to the attic");
+        }
+    }
     println!("report: {}", out.report.display());
     squish::finish_event(&out);
     if out.halt.is_some() {
@@ -948,9 +1240,9 @@ fn overview_cmd(a: OverviewArgs) -> Result<()> {
 
 fn pending_cmd(a: PendingArgs) -> Result<()> {
     let repo = a.repo.resolve()?;
-    let into_sha = git::resolve(&repo, &a.into)?;
+    let into_sha = crate::work::resolve(&repo, &a.into)?;
     let into = if a.into == "HEAD" {
-        crate::merge::current_branch(&repo).unwrap_or_else(|_| "HEAD".into())
+        crate::work::label(&repo)
     } else {
         a.into.clone()
     };
@@ -978,7 +1270,232 @@ fn pending_cmd(a: PendingArgs) -> Result<()> {
     Ok(())
 }
 
+/// `cves --code`: every CVE's fix against the base's code (`code_check`).
+/// The files the build compiles, for a check of the tree at `base`: the configured set, else that of
+/// the run kept for the base.
+fn compiled_for(
+    repo: &Path,
+    base: &str,
+    configured: Option<PathBuf>,
+) -> Result<Option<std::collections::HashSet<String>>> {
+    // With none configured, the set of the run kept for this base, as in the browser.
+    let compiled = match configured {
+        Some(p) => Some(p),
+        None => base_run(repo, base)?.and_then(|r| Some(r.parent()?.join("compiled.txt"))),
+    };
+    Ok(
+        match compiled.filter(|p| candidates::compiled_set_present(p)) {
+            Some(p) => {
+                eprintln!("compiled set {}", p.display());
+                Some(candidates::load_compiled_set(&p)?)
+            }
+            None => {
+                eprintln!(
+                    "no usable compiled set: commits to code that is not built are listed too"
+                );
+                None
+            }
+        },
+    )
+}
+
+/// The releases above the work branch: list them, or merge one for `pull`.
+fn releases_cmd(repo: &Path, a: &PointReleaseArgs) -> Result<()> {
+    use crate::release::{self, Merged};
+    if let (Some(log), Some(to)) = (&a.mend, a.to.as_deref()) {
+        let log = std::fs::read(log).with_context(|| format!("reading {}", log.display()))?;
+        let name = release::ref_name(to);
+        match release::mend(repo, &name, &String::from_utf8_lossy(&log))? {
+            Some((sha, done)) => {
+                done.iter().for_each(|l| println!("{l}\n"));
+                println!("{name} is now {}", git::short(&sha));
+                println!(
+                    "line by line: {}",
+                    release::report_path(repo, to)?.display()
+                );
+            }
+            None => println!("no rule answers for the errors of this build"),
+        }
+        return Ok(());
+    }
+    let work = crate::work::head(repo)?;
+    let (upstream, _) = git::resolve_upstream(repo, &a.upstream.upstream)?;
+    let index = match &a.vulns.vulns_dir {
+        Some(d) => Some(annotate::CveIndex::build(d)?),
+        None => None,
+    };
+    let base = crate::work::base_of(repo, &work)?;
+    let compiled = compiled_for(repo, &base, a.compiled.compiled_set.clone())?;
+    let given = release::Given {
+        cves: index.as_ref(),
+        compiled: compiled.as_ref(),
+    };
+    eprintln!("looking at the releases of {upstream}");
+    let all = match a.to.as_deref() {
+        Some(to) => release::upto(repo, &work, &upstream, given, to)?,
+        None => release::list(repo, &work, &upstream, given)?,
+    };
+    let Some(to) = a.to.as_deref() else {
+        print!("{}", all.text());
+        return Ok(());
+    };
+    let one = all.find(to)?;
+    if a.merge && !a.afresh && release::ready(repo, &work, one)?.is_some() {
+        println!("{to} was merged before and that merge is used; --afresh makes it anew");
+    }
+    if a.rules {
+        print!("{}", release::preview(repo, &all, one, given)?);
+        return Ok(());
+    }
+    let kept = match &a.with {
+        Some(rev) => release::adopt(repo, &work, one, rev)?,
+        None if !one.reverts.is_empty() && !a.take_in && !a.keep_reverts => {
+            println!(
+                "{to} builds on what this tree reverted: {}.\nWith --take-in it is taken back in, \
+                 each in a commit of its own; with --keep-reverts the places go to the resolve \
+                 screen. Nothing was merged.",
+                one.reverted()
+            );
+            std::process::exit(1);
+        }
+        None => match release::merge(
+            repo,
+            &all,
+            one,
+            given,
+            release::Wish {
+                take_in: a.take_in,
+                afresh: a.afresh,
+            },
+        )? {
+            Merged::Kept(name) => name,
+            Merged::Open(f) => {
+                println!("{}", f.message(to));
+                std::process::exit(1);
+            }
+        },
+    };
+    let report = release::report_path(repo, to)?;
+    if std::fs::metadata(&report).is_ok_and(|m| m.len() > 0) {
+        println!("what the rules decided, line by line: {}", report.display());
+    }
+    println!("{to} is merged as {kept}; no branch moved. Build it and move onto it with\n");
+    println!("  toboggan pull {kept}");
+    Ok(())
+}
+
+/// `--picks` and `--redo`: the newest release merge of the work branch.
+fn past_release(repo: &Path, a: &PointReleaseArgs) -> Result<()> {
+    use crate::release::{self, Merged};
+    let index = match &a.vulns.vulns_dir {
+        Some(d) => Some(annotate::CveIndex::build(d)?),
+        None => None,
+    };
+    let head = crate::work::head(repo)?;
+    let Some(past) = release::past(repo, &head)? else {
+        println!("nothing was decided by hand in a release merge of this branch");
+        return Ok(());
+    };
+    if a.picks {
+        println!("{} ({}):\n", past.version, git::short(&past.merge));
+        for l in crate::picks::report(&past.picks(repo, &head, index.as_ref())?) {
+            println!("{l}");
+        }
+        return Ok(());
+    }
+    match release::again(repo, &past, &head, index.as_ref())? {
+        Merged::Kept(name) => {
+            println!("the new picks are kept as {name}; no branch moved. Build and move with\n");
+            println!("  toboggan pull {name}");
+        }
+        Merged::Open(f) => {
+            println!("{}", f.message(&past.version));
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+fn point_release_cmd(a: PointReleaseArgs) -> Result<()> {
+    let repo = a.repo.resolve()?;
+    if a.redo || a.picks {
+        return past_release(&repo, &a);
+    }
+    if a.list || a.merge || a.rules || a.mend.is_some() || a.with.is_some() {
+        return releases_cmd(&repo, &a);
+    }
+    let base = crate::work::resolve_base(&repo, &a.base.base)
+        .with_context(|| format!("resolving base {}", a.base.base))?;
+    let set = compiled_for(&repo, &base, a.compiled.compiled_set)?;
+    let (upstream, _) = git::resolve_upstream(&repo, &a.upstream.upstream)?;
+    let to = a.to.as_deref();
+    let plan = crate::point_release::plan(&repo, &base, &upstream, to, set.as_ref())?;
+    print!("{}", plan.text());
+    if let Some(path) = a.lacking {
+        std::fs::write(&path, plan.list())
+            .with_context(|| format!("writing {}", path.display()))?;
+        eprintln!("list of the commits the tree lacks: {}", path.display());
+    }
+    Ok(())
+}
+
+fn susfs_cmd(a: SusfsArgs) -> Result<()> {
+    use crate::susfs;
+    let repo = a.repo.resolve()?;
+    let dir = a.susfs.susfs_dir.with_context(|| {
+        let key = crate::config::key::SUSFS_DIR;
+        format!("a susfs4ksu checkout is required: --susfs-dir or {key}")
+    })?;
+    let patch = susfs::patch_in(&dir)?;
+    let release = crate::release::ref_name(&a.tree);
+    let rev = match git::ref_value(&repo, &release)? {
+        Some(sha) => sha,
+        None => git::resolve(&repo, &a.tree)?,
+    };
+    let ask = |s: &crate::resolve::Session| {
+        crate::resolve::decide(
+            s,
+            &s.files,
+            &format!("tree {}", git::short(&rev)),
+            "SUSFS",
+            None,
+        )
+    };
+    let screen = !a.dry_run && std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let fit = susfs::fit_with(&repo, &rev, &patch, screen.then_some(&ask))?;
+    print!("{}", fit.text());
+    if !fit.present && !a.dry_run {
+        let out = match a.out {
+            Some(d) => std::path::absolute(d)?,
+            None => susfs::out_dir(&repo, &fit.version)?,
+        };
+        fit.write(&out)?;
+        println!(
+            "\nsettings for the kernel build script:\n\n{}",
+            fit.settings(&out)
+        );
+    }
+    if !fit.done() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cves_code(a: CvesArgs) -> Result<()> {
+    let repo = a.repo.resolve()?;
+    let base = crate::work::resolve_base(&repo, &a.base.base)
+        .with_context(|| format!("resolving base {}", a.base.base))?;
+    let set = compiled_for(&repo, &base, a.compiled.compiled_set)?;
+    let vulns = a.vulns.require()?;
+    let upstream = &a.upstream.upstream;
+    let all = crate::code_check::run(&repo, &base, upstream, &vulns, set.as_ref())?;
+    report::print_code_check(&repo, &base, &all)
+}
+
 fn cves_cmd(a: CvesArgs) -> Result<()> {
+    if a.code {
+        return cves_code(a);
+    }
     let repo = a.repo.resolve()?;
     let results_path = resolve_join(&repo, a.results, a.run_dir, a.name.as_deref())?;
     let mut cat = catalog::Catalog::open(
@@ -1051,7 +1568,14 @@ fn export_cmd(a: ExportArgs) -> Result<()> {
     } else {
         Some(a.branch.unwrap_or_else(|| export::default_branch(&out_dir)))
     };
+    let mut may_reopen = std::collections::HashSet::new();
+    if a.reopen {
+        for i in &items {
+            may_reopen.insert(git::resolve(&repo, &i.sha)?);
+        }
+    }
     let cfg = export::Config {
+        may_reopen,
         repo,
         base: a.base.base,
         items,
@@ -1102,15 +1626,18 @@ fn enrich(
             cat.set_compiled(candidates::load_compiled_set(path)?);
         } else {
             eprintln!(
-                "compiled set {} missing or empty; relevance unknown",
+                "compiled set {} missing, empty or without drivers; relevance unknown",
                 path.display()
             );
         }
     }
     if let Some(dir) = vulns {
         eprintln!("indexing CVEs from {} ...", dir.display());
-        let idx = annotate::CveIndex::build(dir)
-            .with_context(|| format!("building CVE index from {}", dir.display()))?;
+        let idx = {
+            let _busy = crate::busy::Line::start("indexing CVEs");
+            annotate::CveIndex::build(dir)
+                .with_context(|| format!("building CVE index from {}", dir.display()))?
+        };
         let (f, i) = idx.len();
         empty = f == 0 && i == 0;
         if empty {
@@ -1120,6 +1647,7 @@ fn enrich(
                 dir.display()
             );
         }
+        let _busy = crate::busy::Line::start("matching CVEs to commits");
         cat.set_cve_index(idx)?;
         let fixes: Vec<usize> = (0..cat.base_index)
             .filter(|&i| cat.rows[i].fixes_cve())
@@ -1139,16 +1667,38 @@ fn browse_cmd(a: BrowseArgs) -> Result<()> {
         None
     };
     let explicit = a.results.is_some() || a.run_dir.is_some() || a.name.is_some();
-    let base = chain.clone().unwrap_or_else(|| a.base.base.clone());
+    let base = match &chain {
+        Some(tip) => tip.clone(),
+        None if a.base.base == "HEAD" => {
+            // Reading HEAD first repairs a checkout of a deleted tool branch (`gate::restore_head`).
+            git::head(&repo)?;
+            crate::work::rev(&repo)
+        }
+        None => a.base.base.clone(),
+    };
     let note = chain.as_ref().map(|tip| {
         format!(
-            "continuing on the integrated chain {} at {} (ahead of {}) as --chain asked; M merges \
+            "continuing on the integrated chain {} at {} (ahead of {}) as --chain asked; 'M' merges \
              the chain",
             crate::merge::CHAIN,
             crate::git::short(tip),
             a.base.base
         )
     });
+    // A merge is not a base of its own (`work::base_of`). Verdicts an earlier version swept against
+    // one hold for the commit it stands for, whose tree is the same.
+    let base = match git::resolve(&repo, &base) {
+        Ok(tip) => match crate::work::base_of(&repo, &tip)? {
+            real if real != tip => {
+                if let Err(e) = crate::pull::adopt_run(&repo, &tip, &real) {
+                    eprintln!("warning: verdicts of the merge {tip} not carried over: {e:#}");
+                }
+                real
+            }
+            _ => base,
+        },
+        Err(_) => base,
+    };
     let results_path = match &chain {
         Some(tip) if !explicit => Some(
             git::common_dir(&repo)?
@@ -1173,8 +1723,15 @@ fn browse_cmd(a: BrowseArgs) -> Result<()> {
             .unwrap_or_else(|| p.display().to_string()),
         None => "no run".to_string(),
     };
-    let mut cat =
-        catalog::Catalog::open(&repo, &base, &a.upstream.upstream, results_path.as_deref())?;
+    let mut cat = {
+        let _busy = (!a.daemon).then(|| crate::busy::Line::start("reading the commit list"));
+        catalog::Catalog::open(
+            &repo,
+            &base,
+            &a.upstream.for_browser(&repo),
+            results_path.as_deref(),
+        )?
+    };
     // The compiled-set path is made absolute against the launch directory, so the sweep child and
     // the notes shown in the browser name the same file. With none configured, the joined run's own
     // `compiled.txt` is used; a sweep from the browser generates it there.
@@ -1201,7 +1758,7 @@ fn browse_cmd(a: BrowseArgs) -> Result<()> {
         }
         let args = secure_args(
             &cat.base,
-            &a.upstream.upstream,
+            &cat.upstream_name,
             &absolute(vulns)?,
             compiled_path.as_deref(),
             cmd,
@@ -1243,6 +1800,15 @@ fn browse_cmd(a: BrowseArgs) -> Result<()> {
         Some(format!(
             "no CVE records under {} (BKT_VULNS_DIR): no CVE states, no yellow bar",
             a.vulns.vulns_dir.as_deref().unwrap().display()
+        ))
+    } else if let Some(p) = compiled_path
+        .as_deref()
+        .filter(|p| candidates::compiled_set_incomplete(p))
+    {
+        Some(format!(
+            "{} lists no drivers and is not used: relevance is unknown until the next sweep (S) \
+             makes it again",
+            p.display()
         ))
     } else {
         note
@@ -1523,9 +2089,28 @@ fn resolve_latest_results(repo: &Path) -> Result<PathBuf> {
 
 fn run(a: RunArgs) -> Result<()> {
     let repo = a.repo.resolve()?;
+    let run_dir = match a.run_dir {
+        Some(d) => d,
+        None => default_run_dir(&repo, &a.name)?,
+    };
+    crate::job::begin(crate::job::Job {
+        repo: repo.clone(),
+        kind: "sweep",
+        report: spine::sweep_report(&run_dir),
+        marker: a.pending_marker,
+    });
 
-    let candidates = if let Some(tip) = &a.range {
-        candidates::from_range(&repo, &a.base.base, tip)?
+    let resumed = crate::restart::resumed();
+    let base = resumed.and_then(|r| r.base.clone()).unwrap_or(a.base.base);
+    let base =
+        crate::work::resolve(&repo, &base).with_context(|| format!("resolving base {base}"))?;
+    // Candidates read from standard input cannot be read again.
+    if !a.stdin {
+        crate::restart::allow(true);
+    }
+
+    let mut candidates = if let Some(tip) = &a.range {
+        candidates::from_range(&repo, &base, tip)?
     } else if let Some(file) = &a.candidates {
         candidates::from_revs(&repo, candidates::RevSource::File(file.clone()))?
     } else if a.stdin {
@@ -1534,21 +2119,23 @@ fn run(a: RunArgs) -> Result<()> {
         bail!("one of --range, --candidates, or --stdin is required");
     };
 
+    // A redo sweep classifies everything it is given; what it did before it restarted itself stands.
+    if let Some(sha) = resumed.and_then(|r| r.after.as_ref()).filter(|_| a.redo) {
+        if let Some(i) = candidates.iter().position(|c| c.sha == *sha) {
+            candidates.drain(..=i);
+        }
+    }
+
     if candidates.is_empty() {
         eprintln!("no candidates; nothing to do");
         return Ok(());
     }
 
-    let run_dir = match a.run_dir {
-        Some(d) => d,
-        None => default_run_dir(&repo, &a.name)?,
-    };
-
-    // A missing or empty --compiled-set file is generated by the spine from the run's own build output
-    // once the baseline has populated it; an existing file is loaded as given.
+    // A missing, empty or incomplete --compiled-set file is generated by the spine from the run's own
+    // build output once the baseline has populated it; an existing one is loaded, and completed then.
     let (compiled_set, compiled_set_generate) = match &a.compiled.compiled_set {
         Some(p) if candidates::compiled_set_present(p) => {
-            (Some(candidates::load_compiled_set(p)?), None)
+            (Some(candidates::load_compiled_set(p)?), Some(p.clone()))
         }
         Some(p) => (None, Some(p.clone())),
         None => (None, None),
@@ -1570,14 +2157,15 @@ fn run(a: RunArgs) -> Result<()> {
 
     let mut cfg = spine::RunConfig {
         repo,
-        base_rev: a.base.base,
+        base_rev: base.clone(),
         candidates,
         build_cmd: a.build.require_cmd()?,
         build_dir: a.build.build_dir,
+        skip_baseline: a.skip_baseline
+            || (resumed.is_some() && spine::baseline_ok(&run_dir, &base)),
         run_dir,
         timeout: Duration::from_secs(a.timeout),
         redo: a.redo,
-        skip_baseline: a.skip_baseline,
         apply_only: a.apply_only,
         stop_after_applies: None,
         compiled_set,
@@ -1589,7 +2177,9 @@ fn run(a: RunArgs) -> Result<()> {
         progress: None,
     };
 
-    let results_path = match spine::run(&mut cfg) {
+    let swept = spine::run(&mut cfg);
+    crate::restart::exec_if_stopped(&base)?;
+    let results_path = match swept {
         Ok(p) => p,
         Err(e) => {
             if let Some(b) = e.downcast_ref::<spine::BaseMoved>() {
@@ -1606,6 +2196,8 @@ fn run(a: RunArgs) -> Result<()> {
         }
     };
     eprintln!("results: {}", results_path.display());
+    // Printed before the `finished` event, which closes the job's report.
+    let printed = report::print(&results_path);
     if crate::build::interrupted() {
         crate::events::finish(
             crate::events::Outcome::Stopped,
@@ -1625,7 +2217,7 @@ fn run(a: RunArgs) -> Result<()> {
             Some(&results_path),
         );
     }
-    report::print(&results_path)
+    printed
 }
 
 fn build_safe_cmd(a: BuildSafeArgs) -> Result<()> {
@@ -1780,7 +2372,173 @@ fn refs_cmd(a: RefsArgs) -> Result<()> {
     Ok(())
 }
 
+fn pull_cmd(a: PullArgs) -> Result<()> {
+    use crate::pull;
+    let repo = a.repo.resolve()?;
+    if a.dry_run {
+        match pull::fetched(&repo, a.from.as_deref())? {
+            Some(f) => {
+                println!("{}", f.line());
+                if let Some(r) = &f.stale {
+                    println!("{} moved since {r} was built", f.into);
+                }
+            }
+            None => println!("no fetched branch to pull from: name one (origin/<branch>)"),
+        }
+        println!("(dry run: nothing written)");
+        return Ok(());
+    }
+    let records = crate::integrate::browser_dir(&repo)?;
+    std::fs::create_dir_all(&records)?;
+    let report = records.join("report.txt");
+    crate::job::begin(crate::job::Job {
+        repo: repo.clone(),
+        kind: "integrate",
+        report: report.clone(),
+        marker: None,
+    });
+    let Some(build_cmd) = a.build.build_cmd.filter(|c| !c.trim().is_empty()) else {
+        bail!("a pull is checked by building it: set BKT_BUILD_CMD or pass --build-cmd");
+    };
+    let notes = guard_reopened(&repo, &a.vulns)?;
+    let out = pull::run(&pull::Config {
+        notes,
+        vulns: a.vulns.vulns_dir.clone(),
+        susfs: a.susfs.susfs_dir,
+        from: a.from,
+        into: a.into.unwrap_or_else(squish::new_result_name),
+        build_cmd,
+        build_dir: a.build.build_dir,
+        timeout: Duration::from_secs(a.timeout),
+        max_excerpt_lines: a.excerpt_lines,
+        records_dir: records,
+        verdicts: a.verdicts,
+        repo,
+    })?;
+    print!("\n{}", pull::render(&out));
+    pull::finish_event(&out, &report);
+    if !matches!(out.end, pull::End::Moved | pull::End::UpToDate) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn undo_cmd(a: UndoArgs) -> Result<()> {
+    let u = crate::merge::undo(&a.repo.repo)?;
+    println!(
+        "undid the merge of {}: {} is back at {}",
+        u.was.branch,
+        u.was.into,
+        crate::git::short(&u.head)
+    );
+    if let Some(note) = crate::merge::carried_note(&u.carried) {
+        println!("{note}");
+    }
+    for b in &u.restored {
+        println!("{b} is live again");
+    }
+    Ok(())
+}
+
+fn leave_out_cmd(a: LeaveOutArgs) -> Result<()> {
+    let repo = a.repo.resolve()?;
+    if a.commits.is_empty() {
+        let entries = crate::leave_out::load(&repo)?;
+        if entries.is_empty() {
+            println!("nothing is left out");
+        }
+        for e in &entries {
+            println!("{}", e.line());
+        }
+        return Ok(());
+    }
+    let changes = crate::leave_out::find(&repo, &a.commits)?;
+    let n = crate::leave_out::leave_out(&repo, &changes)?;
+    for c in &changes {
+        println!(
+            "left out: {} {} {}",
+            crate::leave_out::word(c.key.1),
+            git::short(&c.key.0),
+            c.subject
+        );
+    }
+    println!("{n} commit(s) newly left out; integrate again ('I' in 'V') to build without them");
+    Ok(())
+}
+
+fn put_back_cmd(a: PutBackArgs) -> Result<()> {
+    let repo = a.repo.resolve()?;
+    let entries = crate::leave_out::load(&repo)?;
+    let mut keys: Vec<crate::leave_out::Key> = Vec::new();
+    if a.all {
+        keys.extend(entries.iter().map(|e| e.key.clone()));
+    }
+    for name in &a.commits {
+        let sha = git::resolve(&repo, name)?;
+        let of_branch = crate::pending::change_of(&git::message(&repo, &sha)?, &sha);
+        let before = keys.len();
+        keys.extend(
+            entries
+                .iter()
+                .filter(|e| e.key.0 == sha || e.key == of_branch)
+                .map(|e| e.key.clone()),
+        );
+        if keys.len() == before {
+            bail!("{name} is not left out; nothing was changed");
+        }
+    }
+    crate::reopen::allow(&repo, &keys)?;
+    crate::leave_out::put_back(&repo, &keys)?;
+    for e in entries.iter().filter(|e| keys.contains(&e.key)) {
+        println!("back in: {}", e.line());
+    }
+    println!("integrate again ('I' in 'V') to build with what was put back");
+    Ok(())
+}
+
+fn restore_cmd(a: RestoreArgs) -> Result<()> {
+    let repo = &a.repo.repo;
+    let attic = crate::overview::attic(repo);
+    let mut entries = Vec::new();
+    for n in &a.names {
+        // Oldest retirement first: the last match is the newest.
+        match attic
+            .iter()
+            .rev()
+            .find(|e| e.ref_name == *n || e.branch == *n || e.leaf() == n)
+        {
+            Some(e) => entries.push(e.clone()),
+            None => bail!("{n} is not in the attic"),
+        }
+    }
+    let done = crate::merge::restore(repo, &entries)?;
+    for e in &entries {
+        if done.contains(&e.branch) {
+            println!("{} is live again", e.branch);
+        } else {
+            println!(
+                "{} left in the attic: a branch of that name is live",
+                e.branch
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Leave the reverts out that open a CVE again or close none (docs/verbs.md R2, R6): the lines that
+/// name them. Without a vulns checkout nothing is known about them.
+fn guard_reopened(repo: &Path, vulns: &crate::config::VulnsOpts) -> Result<Vec<String>> {
+    let Some(dir) = &vulns.vulns_dir else {
+        return Ok(Vec::new());
+    };
+    let index = annotate::CveIndex::build(dir)?;
+    Ok(crate::reopen::guard(repo, &index)?.notes())
+}
+
 fn merge_cmd(a: MergeArgs) -> Result<()> {
+    for l in guard_reopened(&a.repo.repo, &a.vulns)? {
+        println!("{l}");
+    }
     let m = crate::merge::merge(&a.repo.repo, &a.branch, a.untested)?;
     println!(
         "merged {} into {}: {} commit(s), merge commit {}",
@@ -1789,7 +2547,7 @@ fn merge_cmd(a: MergeArgs) -> Result<()> {
         m.commits,
         crate::git::short(&m.head)
     );
-    if let Some(note) = m.edits_note() {
+    if let Some(note) = m.carried_note() {
         println!("{note}");
     }
     if m.untested {
@@ -1799,7 +2557,7 @@ fn merge_cmd(a: MergeArgs) -> Result<()> {
         println!("retired {b} to the attic: {} holds it", m.into);
     }
     println!(
-        "nothing was pushed. Undo with: git reset --hard ORIG_HEAD. Keep working on it with: \
+        "nothing was pushed. Undo with: toboggan undo. Keep working on it with: \
          --base {} --name {}",
         m.into,
         crate::merge::run_name_for(&m.head)

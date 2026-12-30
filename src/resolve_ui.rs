@@ -27,6 +27,8 @@ use ratatui::widgets::{Block as Pane, List, ListItem, ListState, Paragraph, Wrap
 use ratatui::Frame;
 
 use crate::conflict::{self, Segment};
+use crate::peek::{Has, Peek};
+use crate::suggest::{self, Addition};
 
 // Lines shown either side of the block under decision, as context.
 const CONTEXT: usize = 3;
@@ -79,6 +81,12 @@ pub struct File {
     edited: Option<Vec<u8>>,
     /// The content the file was made from, for an editor file (what `E` opens).
     raw: Vec<u8>,
+    /// What the reference trees have at each block.
+    pub peeks: Vec<Vec<Peek>>,
+    /// What speaks for and against the sides of each git block (`picks`).
+    pub notes: Vec<Vec<String>>,
+    /// For each block where the release only adds lines: which, and where they belong.
+    adds: Vec<Option<Addition>>,
 }
 
 fn split_lines(b: &[u8]) -> Vec<Vec<u8>> {
@@ -107,6 +115,9 @@ impl File {
             editor: None,
             edited: None,
             raw: Vec::new(),
+            peeks: Vec::new(),
+            notes: Vec::new(),
+            adds: Vec::new(),
         };
         if conflict::looks_binary(content) {
             f.raw = content.to_vec();
@@ -138,7 +149,30 @@ impl File {
             }
         }
         f.decide = vec![Decide::Undecided; k];
+        let lines: Vec<&[u8]> = f.alines.iter().map(|l| l.0.as_slice()).collect();
+        let blocks = f.blocks();
+        let of = |(k, b): (usize, &&conflict::Block)| {
+            // The ancestor of a block that was split belongs to all of its parts.
+            let whole = blocks.iter().filter(|o| o.group == b.group).count() == 1;
+            whole.then(|| suggest::addition(b, &lines, f.block_pos[k]))?
+        };
+        f.adds = blocks.iter().enumerate().map(of).collect();
         f
+    }
+
+    fn adds(&self, k: usize) -> Option<&Addition> {
+        self.adds.get(k)?.as_ref()
+    }
+
+    /// Strike the lines of B that the release did not add, or take these strikes back.
+    fn only_added(&mut self, k: usize, on: bool) {
+        let old = self.adds(k).map(|a| a.old.clone()).unwrap_or_default();
+        for i in old {
+            match on {
+                true => self.struck.insert(LineId::B(k, i)),
+                false => self.struck.remove(&LineId::B(k, i)),
+            };
+        }
     }
 
     fn blocks(&self) -> Vec<&conflict::Block> {
@@ -368,7 +402,14 @@ impl File {
             return;
         }
         let path = std::mem::take(&mut self.path);
+        let peeks = std::mem::take(&mut self.peeks);
+        let notes = std::mem::take(&mut self.notes);
         *self = File::new(path, content);
+        // With fewer conflicts left it is not known which are which.
+        if peeks.len() == self.units() {
+            self.peeks = peeks;
+            self.notes = notes;
+        }
     }
 }
 
@@ -477,17 +518,21 @@ impl App {
 
     fn set(&mut self, d: Decide) {
         let unit = self.unit;
+        if !matches!(d, Decide::Graft { .. }) {
+            self.files[self.file].only_added(unit, false);
+        }
         if let Some(slot) = self.files[self.file].decide.get_mut(unit) {
             *slot = d;
             self.message = None;
             self.advance();
         } else {
-            self.message = Some("nothing to decide here; E opens the editor".to_string());
+            self.message = Some("nothing to decide here; 'E' opens the editor".to_string());
         }
     }
 
     fn undo(&mut self) {
         let unit = self.unit;
+        self.files[self.file].only_added(unit, false);
         if let Some(slot) = self.files[self.file].decide.get_mut(unit) {
             *slot = Decide::Undecided;
         }
@@ -550,19 +595,28 @@ impl App {
             return;
         };
         self.place_unit = unit;
+        let adds = self.current().adds(unit);
+        let after = adds.and_then(|a| a.after.as_ref()).map(|a| a.0);
+        let adds = adds.is_some();
         self.place_at = match self.current().decide[unit] {
             Decide::Graft { at } => at,
-            _ => pos,
+            _ => {
+                self.files[self.file].only_added(unit, true);
+                after.unwrap_or(pos)
+            }
         };
         self.mode = Mode::Place;
         self.vscroll = 0;
-        self.message = None;
+        self.message = adds.then(|| {
+            "struck: lines the release did not add. Enter inserts the others here, j/k move"
+                .to_string()
+        });
     }
 
     fn begin_trim(&mut self) {
         let f = self.current();
         if f.editor.is_some() {
-            self.message = Some("nothing to trim here; E opens the editor".to_string());
+            self.message = Some("nothing to trim here; 'E' opens the editor".to_string());
             return;
         }
         // Cursor on the first row of the selected block, else where the block would be.
@@ -687,6 +741,10 @@ impl App {
         let page = self.page() as isize;
         match key.code {
             KeyCode::Esc => {
+                let unit = self.place_unit;
+                if self.current().decision(unit) == Some(Decide::Undecided) {
+                    self.files[self.file].only_added(unit, false);
+                }
                 self.mode = Mode::Hunks;
                 self.vscroll = 0;
                 self.message = None;
@@ -899,7 +957,7 @@ impl App {
             if self.current().unresolved() == 0 {
                 "resolved in the editor".to_string()
             } else {
-                "still not decidable here; E opens the editor again".to_string()
+                "still not decidable here; 'E' opens the editor again".to_string()
             }
         } else {
             "reloaded from the editor; decided conflicts are now plain text".to_string()
@@ -999,10 +1057,10 @@ fn hunk_view(app: &App) -> Vec<Line<'static>> {
         out.push(Line::from(f.path.clone()));
         out.push(Line::from(""));
         if f.unresolved() == 0 {
-            out.push(Line::from("resolved in the editor; E opens it again"));
+            out.push(Line::from("resolved in the editor; 'E' opens it again"));
         } else {
             out.push(Line::from(format!("not decidable here: {why}")));
-            out.push(Line::from("E opens this file in the editor."));
+            out.push(Line::from("'E' opens this file in the editor."));
         }
         return out;
     }
@@ -1083,6 +1141,45 @@ fn hunk_view(app: &App) -> Vec<Line<'static>> {
     for l in context(f, app.unit, false) {
         out.push(Line::from(format!("  {l}")));
     }
+    let peeks = f.peeks.get(app.unit).map_or(&[][..], Vec::as_slice);
+    if !peeks.is_empty() {
+        out.push(Line::from(""));
+    }
+    for p in peeks {
+        let st = match (&p.has, p.before) {
+            (_, true) | (Has::NoFile | Has::Elsewise | Has::Unread, _) => DIM,
+            (Has::A, _) => A_STYLE,
+            (Has::B, _) => B_STYLE,
+            (Has::Own(_), _) => Style::new(),
+        };
+        for l in p.text() {
+            out.push(Line::from(Span::styled(lossy(l.as_bytes()), st)));
+        }
+    }
+    let notes = f.notes.get(b.group).map_or(&[][..], Vec::as_slice);
+    if !notes.is_empty() {
+        out.push(Line::from(""));
+    }
+    for l in notes {
+        let st = match l.split([' ', ':']).next() {
+            Some("checked" | "picked") => Style::new().add_modifier(Modifier::BOLD),
+            Some("A") => A_STYLE,
+            Some("B") => B_STYLE,
+            _ => Style::new(),
+        };
+        out.push(Line::from(Span::styled(lossy(l.as_bytes()), st)));
+    }
+    if let Some(a) = f.adds(app.unit) {
+        let place = match &a.after {
+            Some((at, name)) => format!("before line {}, after the last use of {name}", at + 1),
+            None => "here; j/k move it".to_string(),
+        };
+        out.push(Line::from(""));
+        out.push(Line::from(Span::styled(
+            format!("suggested: 'm' puts only what the release adds {place}"),
+            Style::new().add_modifier(Modifier::BOLD),
+        )));
+    }
     out.push(Line::from(""));
     out.push(Line::from(Span::styled(
         decision_text(f, app.unit),
@@ -1111,10 +1208,14 @@ fn place_view(app: &App) -> (Vec<Line<'static>>, usize) {
                 format!("{:>width$} ┤ insert here ├", ""),
                 Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             )));
-            for l in &incoming {
+            for (i, l) in incoming.iter().enumerate() {
+                let st = match f.is_struck(LineId::B(app.place_unit, i)) {
+                    true => struck_style(),
+                    false => B_STYLE,
+                };
                 out.push(Line::from(Span::styled(
                     format!("{:>width$} + {}", "", lossy(l)),
-                    B_STYLE,
+                    st,
                 )));
             }
         }
@@ -1484,6 +1585,42 @@ mod tests {
     }
 
     #[test]
+    fn m_starts_with_what_the_release_adds_where_it_belongs() {
+        let head =
+            "int parse(void)\n{\n\tnp = find_the_child(dev);\n\tret = read_array(np, mux);\n\n";
+        let old = "\tret = read_the_third(np, mux);\n";
+        let mine = "\tchannel = get_the_channel(dev);\n";
+        let text = format!(
+            "{head}<<<<<<< a\n{mine}||||||| b\n{old}=======\n{old}\tof_node_put(np);\n>>>>>>> c\n}}\n"
+        );
+        let mut a = app(vec![File::new("f.c".into(), text.as_bytes())]);
+        let shown = |a: &App| -> String {
+            let line = |l: &Line| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.to_string())
+                    .collect::<String>()
+            };
+            hunk_view(a).iter().map(line).collect::<Vec<_>>().join("\n")
+        };
+        assert!(shown(&a).contains("before line 5, after the last use of np"));
+        // Left, or answered with B instead: nothing stays struck.
+        a.key(press('m'));
+        a.key(code(KeyCode::Esc));
+        assert_eq!((a.remaining(), a.current().struck.len()), (1, 0));
+        a.key(press('m'));
+        a.key(code(KeyCode::Enter));
+        let want = head.replace("mux);\n\n", "mux);\n\tof_node_put(np);\n\n") + mine + "}\n";
+        assert_eq!(
+            String::from_utf8(a.current().render().unwrap()).unwrap(),
+            want
+        );
+        a.key(press('b'));
+        let b = format!("{head}{old}\tof_node_put(np);\n}}\n");
+        assert_eq!(String::from_utf8(a.current().render().unwrap()).unwrap(), b);
+    }
+
+    #[test]
     fn esc_in_placement_leaves_the_block_undecided() {
         let mut a = app(vec![file("x\n", "o\n", "y\n")]);
         a.key(press('m'));
@@ -1595,6 +1732,39 @@ mod tests {
         assert_eq!(again.units(), 1);
         again.decide[0] = Decide::A;
         assert_eq!(again.render().unwrap(), b"top\ny\ns\nx2\nbottom\n");
+    }
+
+    #[test]
+    fn what_other_trees_have_is_shown_and_decides_nothing() {
+        let mut f = file("own();\n", "", "new();\n");
+        let peek = |has| Peek {
+            tree: "far".into(),
+            version: "5.10.9".into(),
+            before: false,
+            has,
+            elsewhere: Vec::new(),
+        };
+        f.peeks = vec![vec![peek(Has::B), peek(Has::Own(vec!["theirs();".into()]))]];
+        let a = app(vec![f]);
+        let text: Vec<String> = hunk_view(&a).iter().map(|l| l.to_string()).collect();
+        let at = |t: &str| {
+            text.iter()
+                .position(|l| l == t)
+                .unwrap_or_else(|| panic!("{t}"))
+        };
+        assert!(at("far (5.10.9) has B, the new lines") < at("undecided"));
+        at("  theirs();");
+        assert_eq!(a.remaining(), 1);
+    }
+
+    #[test]
+    fn the_check_of_a_block_is_shown_and_decides_nothing() {
+        let mut f = file("own();\n", "", "new();\n");
+        f.notes = vec![vec!["checked: A is the better pick".to_string()]];
+        let a = app(vec![f]);
+        let text: Vec<String> = hunk_view(&a).iter().map(|l| l.to_string()).collect();
+        assert!(text.iter().any(|l| l == "checked: A is the better pick"));
+        assert_eq!(a.remaining(), 1);
     }
 
     #[test]

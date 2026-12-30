@@ -53,9 +53,67 @@ pub fn bytes(b: u64) -> String {
     }
 }
 
+/// `text` broken at spaces into lines of at most `width` characters. A longer word goes on over the
+/// next lines, so nothing of it is lost.
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = vec![String::new()];
+    let mut used = 0;
+    for w in text.split_whitespace() {
+        let n = w.chars().count();
+        if used > 0 && used + 1 + n <= width {
+            out.last_mut().expect("never empty").push(' ');
+            used += 1;
+        } else if used > 0 {
+            out.push(String::new());
+            used = 0;
+        }
+        for c in w.chars() {
+            if used == width {
+                out.push(String::new());
+                used = 0;
+            }
+            out.last_mut().expect("never empty").push(c);
+            used += 1;
+        }
+    }
+    out
+}
+
+/// `line` of a report in rows of at most `width` characters, unchanged when it fits. What goes on
+/// over the next rows is indented past the line's own indent.
+pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
+    if line.chars().count() <= width {
+        return vec![line.to_string()];
+    }
+    let own = line.len() - line.trim_start().len();
+    let own = own.min(width / 2);
+    let next = (own + 4).min(width / 2);
+    wrap_words(line, width - next)
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| format!("{}{l}", " ".repeat(if i == 0 { own } else { next })))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapping_loses_nothing() {
+        assert_eq!(wrap_words("a bc  def\ng", 4), ["a bc", "def", "g"]);
+        assert_eq!(
+            wrap_words("ab abcdefghij k", 4),
+            ["ab", "abcd", "efgh", "ij k"]
+        );
+        assert_eq!(wrap_words("", 4), [""]);
+        assert_eq!(wrap_line("  a  b", 6), ["  a  b"]);
+        assert_eq!(
+            wrap_line("  drivers/a.c:1: error here", 18),
+            ["  drivers/a.c:", "      1: error", "      here"]
+        );
+    }
 
     #[test]
     fn fit_and_clip() {

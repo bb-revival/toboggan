@@ -52,7 +52,7 @@ fn item(sha: &str, band: Band) -> Item {
 }
 
 #[test]
-fn batches_alternate_bands_oldest_first_with_reverts_last() {
+fn batches_run_the_reverts_then_alternate_bands_oldest_first() {
     // Newest first, as the catalog lists upstream rows.
     let order: Vec<String> = ["a5", "a4", "a3", "b3", "b2", "b1"]
         .iter()
@@ -80,7 +80,7 @@ fn batches_alternate_bands_oldest_first_with_reverts_last() {
         .iter()
         .map(shas)
         .collect();
-    assert_eq!(got, vec!["b1,b2", "a3,a4", "b3", "a5", "t1"]);
+    assert_eq!(got, vec!["t1", "b1,b2", "a3,a4", "b3", "a5"]);
 }
 
 #[test]
@@ -142,6 +142,7 @@ fn the_worker_secures_what_builds_and_reports_the_rest() {
         first_scan: false,
         disk_min: None,
         vulns_pull: std::time::Duration::ZERO,
+        upstream_fetch: std::time::Duration::ZERO,
     };
     secure::run(&cfg).unwrap();
 
@@ -166,6 +167,8 @@ fn the_worker_secures_what_builds_and_reports_the_rest() {
     let log = git(&repo, &["log", "--format=%s", &format!("{base}..{tip}")]);
     assert!(log.contains("a: fix") && log.contains("c: fix"), "{log}");
     assert!(log.contains("Revert \"e: hole without a fix\""), "{log}");
+    // The revert ran first, as in an integrate.
+    assert!(log.ends_with("Revert \"e: hole without a fix\""), "{log}");
     assert!(!log.contains("breaks") && !log.contains("d: fix"), "{log}");
 
     let report = std::fs::read_to_string(secure::dir(&repo).unwrap().join("report.txt")).unwrap();
@@ -182,6 +185,58 @@ fn the_worker_secures_what_builds_and_reports_the_rest() {
         secure::load(&repo, &base).unwrap().outcomes.len(),
         p.outcomes.len()
     );
+}
+
+#[test]
+fn the_worker_does_not_stack_what_was_left_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "test"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    write_commit(&repo, "r.c", "root\n", "root");
+    let intro_a = write_commit(&repo, "a.c", "hole a\n", "a: hole");
+    let intro_b = write_commit(&repo, "b.c", "hole b\n", "b: hole");
+    git(&repo, &["checkout", "-q", "-b", "upstream"]);
+    let fix_a = write_commit(&repo, "a.c", "fixed a\n", "a: fix");
+    let fix_b = write_commit(&repo, "b.c", "fixed b\n", "b: fix");
+    git(&repo, &["checkout", "-q", "main"]);
+    let vulns = tmp.path().join("vulns");
+    dyad(&vulns, "CVE-2025-0101", &intro_a, &fix_a);
+    dyad(&vulns, "CVE-2025-0102", &intro_b, &fix_b);
+    toboggan::leave_out::leave_out(
+        &repo,
+        &[toboggan::leave_out::Change {
+            sha: "copy".into(),
+            key: (fix_a.clone(), Way::Pick),
+            subject: "a: fix".into(),
+        }],
+    )
+    .unwrap();
+    secure::run(&secure::Config {
+        repo: repo.clone(),
+        base_rev: intro_b.clone(),
+        upstream: "upstream".into(),
+        vulns_dir: vulns,
+        compiled_set: None,
+        build_cmd: "true".into(),
+        build_dir: None,
+        chunk: 25,
+        cores: Some(1),
+        timeout: Duration::from_secs(60),
+        follow: None,
+        once: true,
+        first_scan: false,
+        disk_min: None,
+        vulns_pull: Duration::ZERO,
+        upstream_fetch: Duration::ZERO,
+    })
+    .unwrap();
+    let p = secure::load(&repo, &intro_b).unwrap();
+    let done: Vec<&str> = p.outcomes.iter().map(|o| o.item.sha.as_str()).collect();
+    assert_eq!(done, vec![fix_b.as_str()]);
 }
 
 #[test]
@@ -214,6 +269,6 @@ fn reverts_are_scheduled_newest_first() {
         .collect();
     assert_eq!(
         got,
-        vec![vec!["a1".to_string()], vec!["t2".into(), "t1".into()]]
+        vec![vec!["t2".to_string(), "t1".into()], vec!["a1".into()]]
     );
 }

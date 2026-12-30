@@ -1,5 +1,5 @@
 // An idle secure worker pulls the vulns repository and stacks the fixes of CVE records that arrive
-// after its pass finished. Run as a child process, since the interrupt flag is process-wide.
+// after its pass finished; the upstream branch is fetched in the same way. Run as a child process, since the interrupt flag is process-wide.
 
 use std::path::Path;
 use std::process::Command;
@@ -56,6 +56,16 @@ fn an_idle_worker_pulls_new_cve_records_and_secures_them() {
     let fix_a = write_commit(&repo, "a.c", "fixed\n", "a: fix");
     let fix_b = write_commit(&repo, "b.c", "fixed\n", "b: fix");
     git(&repo, &["checkout", "-q", "main"]);
+    // The server the upstream branch is fetched from.
+    let kernel = tmp.path().join("kernel-origin");
+    let (from, to) = (repo.to_str().unwrap(), kernel.to_str().unwrap());
+    git(tmp.path(), &["clone", "-q", "-b", "upstream", from, to]);
+    git(&kernel, &["config", "user.email", "t@example.com"]);
+    git(&kernel, &["config", "user.name", "test"]);
+    git(&kernel, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["remote", "add", "aosp", to]);
+    git(&repo, &["fetch", "-q", "aosp"]);
+    git(&repo, &["branch", "-q", "-u", "aosp/upstream", "upstream"]);
 
     // The vulns "remote" and the worker's checkout of it.
     let origin = tmp.path().join("vulns-origin");
@@ -81,6 +91,7 @@ fn an_idle_worker_pulls_new_cve_records_and_secures_them() {
         .args(["--base", "main", "--upstream", "upstream", "--vulns-dir"])
         .arg(&vulns)
         .args(["--build-cmd", "true", "--vulns-pull", "1"])
+        .args(["--upstream-fetch", "1"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -105,6 +116,19 @@ fn an_idle_worker_pulls_new_cve_records_and_secures_them() {
     );
     wait_for(|| outcomes() == 2, "second record secured");
     wait_for(|| read().contains("2/2 CVEs secured; idle"), "idle again");
+
+    wait_for(|| read().contains("upstream fetched"), "upstream fetched");
+
+    // A fix that lands upstream later is fetched and secured.
+    let fix_c = write_commit(&kernel, "a.c", "fixed again\n", "a: second fix");
+    write_commit(
+        &origin,
+        "cve/published/2025/CVE-2025-0402.dyad",
+        &format!("5.10:{base_a}:5.10.1:{fix_c}\n"),
+        "CVE-2025-0402",
+    );
+    wait_for(|| outcomes() == 3, "fetched fix secured");
+    assert_eq!(git(&repo, &["rev-parse", "upstream"]), fix_c);
 
     let (pid, _) = toboggan::secure::running(&repo).unwrap();
     unsafe { libc::kill(pid, libc::SIGINT) };

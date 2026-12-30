@@ -1,7 +1,7 @@
 // The survey: what can be learned about the tree and the upstream range without applying or
 // building anything, run in the background when the browser opens.
 //
-// Two facts are gathered:
+// Three facts are gathered:
 //
 //   1. Upstream commits the tree already carries under another sha, matched by patch id
 //      (`git log --cherry-mark` over `base...upstream`). The sweep finds these by an empty
@@ -12,8 +12,11 @@
 //      message records an upstream sha it names (`[ Upstream commit X ]`, `(cherry picked from
 //      commit X)`, `commit X upstream`). The changed paths of each hit are read as well, so its
 //      relevance is known without loading it as a row.
+//   3. Whether the code holds the fix of each CVE (`code_check`), whatever the history says. A
+//      vendor tree takes fixes inside bulk commits that name none of them, and a fix that was picked
+//      can be gone again.
 //
-// Both parts keep what they compute in `.git/benos-kernel-tool/survey/`, which is valid for
+// The first two keep what they compute in `.git/benos-kernel-tool/survey/`, which is valid for
 // every base: a commit's changed paths and patch id never change, and the provenance lines of a
 // history once scanned are kept with the tips scanned. A later survey (another base, the worker
 // after the browser) computes only commits not seen before. A lock serialises surveys of one
@@ -37,6 +40,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 
 use crate::annotate::{from_message, CveIndex};
+use crate::code_check::Finding;
 
 /// A CVE hit in the base's history.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -45,6 +49,9 @@ pub struct TreeHit {
     pub introduces: Vec<String>,
     /// The files the commit changes.
     pub paths: Vec<String>,
+    /// Whether the commit brings code in whole: it has no parent, or it changes
+    /// `verdict::BULK_FILES` files or more (a vendor drop, a squashed merge).
+    pub whole: bool,
 }
 
 /// What the survey found.
@@ -62,6 +69,8 @@ pub struct Survey {
     /// patch id, and the Android pick sits in history the base shares with upstream, where no
     /// trailer scan of the base's own commits looks.
     pub carried_as: HashMap<String, (String, String)>,
+    /// Per CVE, whether the code of the base holds its fix. CVEs the code does not decide are left out.
+    pub code: HashMap<String, bool>,
     /// Notes on parts that could not be done (no common history, git failures).
     pub notes: Vec<String>,
 }
@@ -120,6 +129,22 @@ pub fn run_with(
                 s.tree_scanned = true;
             }
             Err(e) => s.notes.push(format!("history CVE scan: {e:#}")),
+        }
+        // Without a kernel version there is no series to look up fixes for.
+        let kernel = crate::code_check::version_at(repo, base).is_ok();
+        match crate::code_check::check(repo, base, Some(upstream), index.dyads(), None) {
+            Err(_) if !kernel => {}
+            Ok(all) => {
+                s.code = all
+                    .into_iter()
+                    .filter_map(|c| match c.finding {
+                        Finding::Present => Some((c.cve, true)),
+                        Finding::Missing => Some((c.cve, false)),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            Err(e) => s.notes.push(format!("code check: {e:#}")),
         }
     }
     s
@@ -471,10 +496,10 @@ pub fn unmatched_right(repo: &Path, left: &str, right: &str) -> Result<Vec<Strin
 
 /// Cache files for provenance lines. The name carries the format: a change to what counts as a
 /// provenance line (v2: `bkt-stack <12 hex>` subjects, the stack commits integrate made before
-/// they carried a trailer) gives new files, so every history is scanned once more under the new
+/// they carried a trailer; v3: what a revert takes out is none) gives new files, so every history is scanned once more under the new
 /// rules. Files of an older format are left in place, unread.
-const PROV_FILE: &str = "provenance-v2";
-const PROV_TIPS_FILE: &str = "provenance-tips-v2";
+const PROV_FILE: &str = "provenance-v3";
+const PROV_TIPS_FILE: &str = "provenance-tips-v3";
 
 /// Provenance lines in the history of `base` not under a tip scanned before: commit sha to the
 /// upstream shas its message names. The commits are split into chunks read by up to `jobs`
@@ -702,14 +727,17 @@ fn tree_cves(
 ) -> Result<HashMap<String, TreeHit>> {
     let mut hits: HashMap<String, TreeHit> = HashMap::new();
     let mut child = crate::git::cmd(repo)
-        .args(["rev-list", "--no-merges", base])
+        .args(["rev-list", "--no-merges", "--parents", base])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .context("spawning git rev-list for the base history")?;
     let stdout = child.stdout.take().context("rev-list pipe")?;
     for line in BufReader::new(stdout).lines() {
-        let sha = line?.trim().to_ascii_lowercase();
+        let line = line?.to_ascii_lowercase();
+        let mut ids = line.split_whitespace().map(str::to_string);
+        let Some(sha) = ids.next() else { continue };
+        let root = ids.next().is_none();
         let key = [sha.clone()];
         let (mut fixes, mut introduces) = (index.fixes(&key), index.introduces(&key));
         // Provenance entries count only for commits in this base's history.
@@ -732,6 +760,7 @@ fn tree_cves(
                     fixes,
                     introduces,
                     paths: Vec::new(),
+                    whole: root,
                 },
             );
         }
@@ -742,6 +771,7 @@ fn tree_cves(
     for (sha, hit) in hits.iter_mut() {
         if let Some(p) = cache.paths.get(sha) {
             hit.paths = p.clone();
+            hit.whole |= p.len() >= crate::verdict::BULK_FILES;
         }
     }
     Ok(hits)

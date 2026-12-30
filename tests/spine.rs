@@ -663,3 +663,55 @@ fn resume_reapplies_changed_filters() {
     run("other.c\n");
     assert_eq!(status_of(&touches_a), "irrelevant");
 }
+
+#[test]
+fn a_compiled_set_is_completed_from_the_build_and_one_without_drivers_is_made_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let base = commit_file(&repo, "a.c", "int a;\n", "base");
+    let touches_a = commit_file(&repo, "a.c", "int a;\nint a2;\n", "change a");
+    let list_path = tmp.path().join("cands.txt");
+    std::fs::write(&list_path, format!("{touches_a}\n")).unwrap();
+    let set_path = tmp.path().join("compiled.txt");
+    let build = "mkdir -p \"$BKT_RUNDIR/out\" && \
+                 printf 'source_a.o := %s/a.c\\n' \"$BKT_WORKTREE\" > \"$BKT_RUNDIR/out/.a.o.cmd\"";
+    let run = |name: &str| {
+        let run_dir = tmp.path().join(name);
+        let out = Command::new(env!("CARGO_BIN_EXE_benos-kt"))
+            .args(["run", "--repo", repo.to_str().unwrap()])
+            .args(["--base", &base, "--candidates"])
+            .arg(&list_path)
+            .args(["--build-cmd", build, "--run-dir"])
+            .arg(&run_dir)
+            .arg("--compiled-set")
+            .arg(&set_path)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "run failed: {err}");
+        let results = std::fs::read_to_string(run_dir.join("results.jsonl")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(results.lines().last().unwrap()).unwrap();
+        (v["status"].as_str().unwrap().to_string(), err)
+    };
+
+    // The set lacks a.c, which the build compiles: added, and what was there stays.
+    std::fs::write(&set_path, "drivers/x.c\n").unwrap();
+    let (status, err) = run("one");
+    assert_eq!(status, "builds", "{err}");
+    assert!(err.contains("lacked 1 path(s)"), "{err}");
+    let set = std::fs::read_to_string(&set_path).unwrap();
+    assert_eq!(set, "a.c\ndrivers/x.c\n");
+
+    // A kernel-sized set without a driver is not used, and is written anew.
+    let many: String = (0..1200).map(|i| format!("kernel/f{i}.c\n")).collect();
+    std::fs::write(&set_path, &many).unwrap();
+    assert!(!toboggan::candidates::compiled_set_present(&set_path));
+    let (status, err) = run("two");
+    assert_eq!(status, "builds", "{err}");
+    assert_eq!(std::fs::read_to_string(&set_path).unwrap(), "a.c\n");
+
+    std::fs::write(&set_path, many + "drivers/base/core.c\n").unwrap();
+    assert!(toboggan::candidates::compiled_set_present(&set_path));
+}

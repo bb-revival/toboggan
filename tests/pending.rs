@@ -48,6 +48,7 @@ fn export_to(repo: &Path, base: &str, items: Vec<Item>, out: &Path, branch: &str
         out_dir: out.to_path_buf(),
         independent: false,
         cves: None,
+        may_reopen: Default::default(),
         branch: Some(branch.to_string()),
     };
     export::run(&cfg).unwrap();

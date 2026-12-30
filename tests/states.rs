@@ -53,6 +53,7 @@ fn states_follow_the_cve_census() {
     git(&repo, &["config", "user.name", "test"]);
     git(&repo, &["config", "commit.gpgsign", "false"]);
 
+    commit(&repo, "root.c", "root");
     let open_intro = commit(&repo, "a.c", "a: open hole");
     let revert_intro = commit(&repo, "b.c", "b: hole without a fix");
     let patched_intro = commit(&repo, "c.c", "c: hole");
@@ -155,6 +156,7 @@ fn hole_fixed_outside_the_build() -> (
     git(&repo, &["config", "user.email", "t@example.com"]);
     git(&repo, &["config", "user.name", "test"]);
     git(&repo, &["config", "commit.gpgsign", "false"]);
+    commit(&repo, "root.c", "root");
     std::fs::write(repo.join("k.c"), "k\n").unwrap();
     git(&repo, &["add", "k.c"]);
     let intro = commit(&repo, "a.c", "a: hole");
@@ -229,6 +231,7 @@ fn related_names_the_upstream_fix_and_the_introducer() {
     git(&repo, &["config", "user.email", "t@example.com"]);
     git(&repo, &["config", "user.name", "test"]);
     git(&repo, &["config", "commit.gpgsign", "false"]);
+    commit(&repo, "root.c", "root");
     let intro = commit(&repo, "a.c", "a: open hole");
     let base = git(&repo, &["rev-parse", "HEAD"]);
     let fix = commit(&repo, "a.c", "a: fix open hole");
@@ -253,4 +256,172 @@ fn related_names_the_upstream_fix_and_the_introducer() {
     assert_eq!(rel.len(), 1, "{rel:?}");
     assert_eq!(rel[0].sha, intro);
     assert_eq!(rel[0].why, "introduced CVE-2025-0101");
+}
+
+/// The first commit of the history and a bulk import hold code that CVE records blame on them.
+/// Neither is an introducer to revert: a CVE without a fix asks for nothing, one with a fix is
+/// listed under the fix, and the fix stays wanted.
+#[test]
+fn commits_that_bring_code_in_whole_are_no_introducers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "test"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+
+    let root = commit(&repo, "a.c", "Linux-2.6.12-rc2");
+    for n in 0..toboggan::verdict::BULK_FILES {
+        std::fs::write(repo.join(format!("v{n}.c")), "int x;\n").unwrap();
+    }
+    git(&repo, &["add", "."]);
+    let bulk = commit(&repo, "b.c", "Merge vendor drop");
+    let own = commit(&repo, "c.c", "c: hole of its own");
+    let base = commit(&repo, "d.c", "d: plain");
+    let fix = commit(&repo, "a.c", "a: fix a hole older than the history");
+    git(&repo, &["branch", "upstream"]);
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+
+    let vulns = tmp.path().join("vulns");
+    dyad(&vulns, "CVE-2025-0101", &root, &fix);
+    dyad(&vulns, "CVE-2025-0102", &root, "0");
+    dyad(&vulns, "CVE-2025-0103", &bulk, "0");
+    dyad(&vulns, "CVE-2025-0104", &own, "0");
+    let index = CveIndex::build(&vulns).unwrap();
+    let survey = toboggan::survey::run(&repo, &base, "upstream", Some(&index));
+
+    let mut cat = Catalog::open(&repo, &base, "upstream", None).unwrap();
+    cat.set_cve_index(index).unwrap();
+    cat.apply_survey(survey);
+    let wanted = vec![
+        ("CVE-2025-0101".to_string(), fix.clone(), State::CveOnTree),
+        ("CVE-2025-0104".to_string(), own.clone(), State::CveToRevert),
+    ];
+    // The same answer from the survey alone and with the history read.
+    assert_eq!(cat.tree_cves_open(), wanted);
+    cat.load_history(100).unwrap();
+    assert_eq!(cat.tree_cves_open(), wanted);
+
+    let at = |sha: &str| cat.rows.iter().position(|r| r.sha == sha).unwrap();
+    assert_eq!(cat.state(at(&root)), State::OnTree);
+    assert_eq!(cat.state(at(&bulk)), State::OnTree);
+    assert_eq!(cat.state(at(&own)), State::CveToRevert);
+    assert_eq!(cat.state(at(&fix)), State::CveFix);
+    assert_eq!(cat.rows[at(&root)].imported_cves(), 2);
+    assert_eq!(cat.rows[at(&own)].imported_cves(), 0);
+    assert!(cat.related(at(&root)).is_empty());
+    assert!(cat.related(at(&fix)).is_empty());
+
+    // The secure worker picks the fix and reverts only the commit with a hole of its own.
+    let mut todo: Vec<String> = toboggan::secure::select(&cat)
+        .into_iter()
+        .map(|i| i.sha)
+        .collect();
+    todo.sort();
+    let mut expected = vec![fix, own];
+    expected.sort();
+    assert_eq!(todo, expected);
+}
+
+#[test]
+fn a_commit_recorded_irrelevant_is_unprocessed_once_the_compiled_set_holds_its_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "test"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    let base = commit(&repo, "a.c", "base");
+    git(&repo, &["checkout", "-q", "-b", "upstream"]);
+    let sha = commit(&repo, "drv.c", "driver change");
+    let results = tmp.path().join("results.jsonl");
+    let record = serde_json::json!({
+        "base": base, "candidate": sha, "short": &sha[..12], "subject": "driver change",
+        "status": "irrelevant", "changed_paths": ["drv.c"],
+    });
+    std::fs::write(&results, format!("{record}\n")).unwrap();
+
+    let mut cat = Catalog::open(&repo, &base, "upstream", Some(&results)).unwrap();
+    assert_eq!(cat.state(0), State::Irrelevant);
+    cat.set_compiled(["a.c".to_string()].into_iter().collect());
+    assert_eq!(cat.state(0), State::Irrelevant);
+    cat.set_compiled(
+        ["a.c".to_string(), "drv.c".to_string()]
+            .into_iter()
+            .collect(),
+    );
+    assert_eq!(cat.state(0), State::Unprocessed);
+    assert!(!cat.rows[0].is_settled());
+}
+
+/// A vendor tree takes a fix inside a bulk commit that does not name it, and a fix that was picked is
+/// taken out by a commit that does not name it either. The code tells both.
+#[test]
+fn the_code_has_the_last_word_on_a_fix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "test"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    let write = |file: &str, body: &str, msg: &str| {
+        let text = format!(
+            "int {}(void)\n{{\n{body}\treturn finish(dev);\n}}\n",
+            &file[..1]
+        );
+        std::fs::write(repo.join(file), text).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", msg]);
+        git(&repo, &["rev-parse", "HEAD"])
+    };
+    let check = "\tif (!dev_is_ready(dev))\n\t\treturn -ENODEV;\n";
+    std::fs::write(
+        repo.join("Makefile"),
+        "VERSION = 5\nPATCHLEVEL = 10\nSUBLEVEL = 0\n",
+    )
+    .unwrap();
+    for f in ["a.c", "b.c", "c.c"] {
+        write(f, "", "root");
+    }
+    let root = git(&repo, &["rev-parse", "HEAD"]);
+    let bulk = write("a.c", check, "a: make sure the device is ready");
+    let gone = write("b.c", check, "b: make sure the device is ready");
+    let open = write("c.c", check, "c: make sure the device is ready");
+    git(&repo, &["branch", "upstream"]);
+
+    git(&repo, &["checkout", "-q", "--detach", &root]);
+    write(
+        "a.c",
+        &format!("\tvendor_log(dev);\n{check}"),
+        "Import the vendor drop",
+    );
+    git(&repo, &["cherry-pick", "-x", &gone]);
+    let picked = git(&repo, &["rev-parse", "HEAD"]);
+    let base = write("b.c", "", "b: tidy up");
+
+    let vulns = tmp.path().join("vulns");
+    dyad(&vulns, "CVE-2025-0201", "0", &bulk);
+    dyad(&vulns, "CVE-2025-0202", "0", &gone);
+    dyad(&vulns, "CVE-2025-0203", "0", &open);
+    let index = CveIndex::build(&vulns).unwrap();
+    let survey = toboggan::survey::run(&repo, &base, "upstream", Some(&index));
+    assert_eq!(survey.notes, Vec::<String>::new());
+    let mut cat = Catalog::open(&repo, &base, "upstream", None).unwrap();
+    cat.load_history(100).unwrap();
+    cat.set_cve_index(index).unwrap();
+    let states = |cat: &Catalog| {
+        [&bulk, &gone, &picked, &open]
+            .map(|sha| cat.state(cat.rows.iter().position(|r| r.sha == *sha).unwrap()))
+    };
+    use State::{CveFix, CvePatched, Reverted};
+    // By the history alone the first two are wrong.
+    assert_eq!(states(&cat), [CveFix, CvePatched, CvePatched, CveFix]);
+    cat.apply_survey(survey);
+    assert_eq!(states(&cat)[..3], [CvePatched, CveFix, Reverted]);
+    assert_eq!(states(&cat)[3], CveFix);
+    let facts = cat.cve_facts("CVE-2025-0201").unwrap();
+    assert!(cat.fixed_how(facts).contains("the code holds the fix"));
 }

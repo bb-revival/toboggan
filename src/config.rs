@@ -13,7 +13,7 @@
 // set, so clap's `env` handling then covers flag > env > file uniformly. An empty BKT_* variable
 // is treated as unset.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -109,6 +109,8 @@ pub mod key {
     pub const DISK_MIN: &str = "BKT_DISK_MIN";
     pub const NO_FIRST_SCAN: &str = "BKT_NO_FIRST_SCAN";
     pub const VULNS_PULL: &str = "BKT_VULNS_PULL";
+    /// Seconds between fetches of the upstream branch.
+    pub const UPSTREAM_FETCH: &str = "BKT_UPSTREAM_FETCH";
     pub const START_FILTER: &str = "BKT_START_FILTER";
     pub const DETACH: &str = "BKT_DETACH";
     /// Commits per integrate batch.
@@ -121,8 +123,13 @@ pub mod key {
     pub const RETRY_KNOWN: &str = "BKT_RETRY_KNOWN";
     /// Related trees consulted for how they carry a commit that conflicts.
     pub const REFERENCE: &str = "BKT_REFERENCE";
+    /// The SUSFS checkout whose kernel patch is fitted to the tree.
+    pub const SUSFS_DIR: &str = "BKT_SUSFS_DIR";
     /// Where a command writes its JSON event stream: `-`, `fd:N` or a path (see `events.rs`).
     pub const EVENTS: &str = "BKT_EVENTS";
+    /// Set by whatever starts a command as a job: the file its output goes to, kept as the job's
+    /// report when it ends (see `job.rs`).
+    pub const JOB_LOG: &str = "BKT_JOB_LOG";
     /// Also exported to the build command: the work tree being built.
     pub const WORKTREE: &str = "BKT_WORKTREE";
     /// Exported to the build command only.
@@ -185,6 +192,10 @@ pub const SETTINGS: &[(&str, &str)] = &[
         "seconds between vulns pulls while the worker idles; 0 never (--vulns-pull)",
     ),
     (
+        key::UPSTREAM_FETCH,
+        "seconds between fetches of the upstream branch; 0 never (--upstream-fetch)",
+    ),
+    (
         key::START_FILTER,
         "list view the browser opens with: compiled or all (--start-filter)",
     ),
@@ -206,10 +217,18 @@ pub const SETTINGS: &[(&str, &str)] = &[
         "reference trees, space-separated name=<ref> or name=<url>#<branch> (see `refs`)",
     ),
     (
+        key::SUSFS_DIR,
+        "susfs4ksu checkout, to fit its kernel patch to a release (--susfs-dir)",
+    ),
+    (
         key::RETRY_KNOWN,
         "true: build commits again although a break is remembered for them (default false)",
     ),
     (key::EVENTS, "JSON event stream: - (stdout), fd:N or a path"),
+    (
+        key::JOB_LOG,
+        "the file this command's output goes to: kept as its report when it ends (docs/events.md)",
+    ),
 ];
 
 /// Variables toboggan exports to every build command (`build::env`).
@@ -265,6 +284,18 @@ pub mod default {
     /// Niceness of the worker's builds: 0, the class of ordinary processes and of containers
     /// started by docker, so a short-lived runner shares the cores instead of starving the build.
     pub const BG_NICE: i32 = 0;
+}
+
+/// What a process that restarts itself hands over (`restart::Resume`): set by it for its own next
+/// start only, not a setting.
+pub const RESUME: &str = "TOBOGGAN_RESUME";
+
+/// Read and remove `RESUME`, so that no child inherits it. Called before any thread is spawned.
+pub fn take_resume() -> Option<String> {
+    let v = std::env::var(RESUME).ok()?;
+    // SAFETY: single-threaded at this point.
+    unsafe { std::env::remove_var(RESUME) };
+    Some(v)
 }
 
 /// Copy the settings file into the environment beneath any variable already set, and drop empty
@@ -446,6 +477,8 @@ pub struct Reference {
     pub url: Option<String>,
     /// The branch (remote) or ref (local).
     pub branch: String,
+    /// The folder the kernel is in, with its trailing slash; empty for the top of the tree.
+    pub dir: String,
 }
 
 /// The reference trees configured in `BKT_REFERENCE`.
@@ -454,7 +487,8 @@ pub fn references() -> Vec<Reference> {
 }
 
 /// Parse `name=<ref>` and `name=<url>#<branch>` entries separated by whitespace, `,` or `;`.
-/// Entries without a name or a branch are skipped.
+/// `:<folder>` behind the branch names the folder a tree keeps the kernel in. Entries without a
+/// name or a branch are skipped.
 pub fn parse_references(v: &str) -> Vec<Reference> {
     v.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
         .filter_map(|e| {
@@ -463,11 +497,18 @@ pub fn parse_references(v: &str) -> Vec<Reference> {
                 Some((u, b)) => (Some(u.to_string()), b.to_string()),
                 None => (None, spec.to_string()),
             };
+            // A branch name holds no colon.
+            let (branch, dir) = match branch.split_once(':') {
+                Some((b, d)) => (b.to_string(), d.trim_matches('/').to_string()),
+                None => (branch, String::new()),
+            };
+            let dir = if dir.is_empty() { dir } else { dir + "/" };
             (!name.is_empty() && !branch.is_empty() && url.as_deref() != Some("")).then(|| {
                 Reference {
                     name: name.to_string(),
                     url,
                     branch,
+                    dir,
                 }
             })
         })
@@ -540,6 +581,53 @@ pub struct UpstreamOpts {
     pub upstream: String,
 }
 
+impl UpstreamOpts {
+    /// The upstream the browser opens on: the one last chosen there with Tab, as long as the
+    /// configured one is still what it was then. `--upstream`, or a setting changed since, wins.
+    pub fn for_browser(&self, repo: &Path) -> String {
+        let configured = configured_upstream();
+        let chosen = upstream_choice(repo)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| {
+                let (name, over) = t.trim_end().split_once('\n')?;
+                (over == configured && self.upstream == configured).then(|| name.to_string())
+            })
+            // A branch deleted since is not worth refusing to open for.
+            .filter(|name| crate::git::resolve_upstream(repo, name).is_ok());
+        chosen.unwrap_or_else(|| self.upstream.clone())
+    }
+}
+
+/// How often the upstream branch is fetched (`BKT_UPSTREAM_FETCH`, seconds; zero: never).
+pub fn upstream_fetch() -> std::time::Duration {
+    get(key::UPSTREAM_FETCH)
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(crate::fetch::DEFAULT_EVERY, std::time::Duration::from_secs)
+}
+
+/// The upstream the settings name, whatever the browser shows.
+fn configured_upstream() -> String {
+    get(key::UPSTREAM).unwrap_or_else(|| default::UPSTREAM.to_string())
+}
+
+/// `<git-common-dir>/benos-kernel-tool/upstream`: the branch chosen in the browser, then the
+/// configured one it was chosen over.
+fn upstream_choice(repo: &Path) -> Option<PathBuf> {
+    let dir = crate::git::common_dir(repo).ok()?;
+    Some(dir.join("benos-kernel-tool").join("upstream"))
+}
+
+/// Keep `name` as the upstream the browser opens on (`UpstreamOpts::for_browser`).
+pub fn remember_upstream(repo: &Path, name: &str) {
+    let Some(p) = upstream_choice(repo) else {
+        return;
+    };
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(p, format!("{name}\n{}\n", configured_upstream()));
+}
+
 /// `--build-cmd` / `--build-dir`.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct BuildOpts {
@@ -583,6 +671,14 @@ impl VulnsOpts {
             )
         })
     }
+}
+
+/// `--susfs-dir` / BKT_SUSFS_DIR.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct SusfsOpts {
+    /// Checkout of susfs4ksu at the branch for this kernel, or its kernel patch itself.
+    #[arg(long, env = key::SUSFS_DIR)]
+    pub susfs_dir: Option<PathBuf>,
 }
 
 /// `--compiled-set` / BKT_COMPILED.

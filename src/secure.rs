@@ -5,19 +5,26 @@
 //
 //   * picks: upstream commits in state `CVE fix` (not in the tree, not moot, compiled, and their
 //     CVE not already fixed in the tree);
-//   * reverts: commits in the tree that introduce a CVE no commit in range fixes (`CVE to revert`).
+//   * reverts: commits in the tree that introduce a CVE no fix is published for (`CVE to revert`).
 //
 // Picks are split at the high-water mark into the band below it (commits the tree passed over)
 // and the band above it, each oldest first, and taken in batches alternating below, above, below,
-// ... so that both bands make progress. Reverts come last, so a revert never meets a fix of the
-// same code.
+// ... so that both bands make progress. Reverts come first, from the base back to the oldest, then
+// the picks: the order squish replays batches in (docs/verbs.md S1), so a commit meets the same tree
+// in the integrate as on this stack.
 //
 // Each batch is stacked on the stack built so far (branch `toboggan-secure`, outside the
 // `toboggan/*` namespace that `pending` and `squish` read) and built once. A conflict drops that
 // commit at once. A failed build is bisected over the batch (the stack below the batch is known to
 // build): the first commit whose prefix breaks is dropped, the commits after it are stacked again,
-// and the batch is built again, until it builds. Every outcome is kept in a state file per base,
-// so a stopped worker resumes where it left off; a report per CVE is rewritten after each batch.
+// and the batch is built again, until it builds (`stack::build_dropping_breakers`, as in the
+// integrate). Every outcome is kept in a state file per base, so a stopped worker resumes where it
+// left off; a report per CVE is rewritten after each batch.
+//
+// A new base does not forget the earlier ones (`queue`). What an earlier base secured goes first, a
+// batch at a time, since it likely builds again; then what was never tried; then what failed, one
+// commit at a time. A break that is remembered and known to hold (`memo`) is passed over at first
+// and built once per base after everything else, so that no break is taken as final.
 //
 // With a ref to follow (`--follow`), the worker looks at it before each batch and, once it has
 // moved, starts over on the new base; the finished batches stay recorded under the old base, and
@@ -28,8 +35,7 @@
 // running build is stopped in place) and SIGUSR2 resumes it; paused time does not count against
 // the build timeout. SIGINT stops it between steps, keeping what was finished.
 
-use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -39,11 +45,22 @@ use serde::{Deserialize, Serialize};
 use crate::build::{self, BuildOutcome};
 use crate::catalog::{Catalog, State};
 use crate::config;
-use crate::git::{self, Direction, StackStep};
+use crate::git::{self, Direction};
+use crate::stack::{self, Applied, Left, Memory, Reason};
 use crate::worktree::Worktree;
+
+mod report;
+mod stage;
+
+use report::write_report;
+pub use report::{load_report, report, Report, ReportEntry};
+pub use stage::{stack, stage, Stack};
 
 /// Commits per batch.
 pub const DEFAULT_CHUNK: usize = 25;
+
+/// Lines of the build error kept with a breaker.
+const EXCERPT_LINES: usize = 8;
 
 /// Branch the secured stack is left on.
 pub const BRANCH: &str = crate::gate::ns::SECURE_BRANCH;
@@ -100,6 +117,12 @@ pub struct Outcome {
     /// The build error, for `Breaks`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub excerpt: String,
+    /// How a secured commit was applied when not by a clean pick (`stack::Step::note`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// It had failed before, on an earlier base or in a remembered break, and was tried again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
 }
 
 /// The worker's state for one base.
@@ -117,11 +140,13 @@ pub struct Progress {
 
 impl Progress {
     /// Failures in a row at the end of the outcomes: a conflict or a break counts, a secured
-    /// commit ends the run of failures, an already-present one is neither.
+    /// commit ends the run of failures, an already-present one is neither. A commit that had failed
+    /// before and fails again says nothing new about the base: it is neither as well.
     pub fn fail_streak(&self) -> usize {
         let mut n = 0;
         for o in self.outcomes.iter().rev() {
             match o.verdict {
+                Verdict::Conflict | Verdict::Breaks if o.again => {}
                 Verdict::Conflict | Verdict::Breaks => n += 1,
                 Verdict::Secured => break,
                 Verdict::Present => {}
@@ -233,9 +258,9 @@ pub fn select(cat: &Catalog) -> Vec<Item> {
     items
 }
 
-/// Order `items` into batches of `chunk`: below and above the mark alternately, oldest first in
-/// each band (by their position in `order`, newest first), then the reverts in the order `order`
-/// gives them (the order to revert them in, see `export::order_reverts`).
+/// Order `items` into batches of `chunk`: the reverts in the order `order` gives them (the order to
+/// revert them in, see `export::order_reverts`), then below and above the mark alternately, oldest
+/// first in each band (by their position in `order`, newest first).
 pub fn schedule(items: &[Item], order: &[String], chunk: usize) -> Vec<Vec<Item>> {
     let chunk = chunk.max(1);
     let pos = |sha: &str| order.iter().position(|s| s == sha).unwrap_or(usize::MAX);
@@ -252,8 +277,7 @@ pub fn schedule(items: &[Item], order: &[String], chunk: usize) -> Vec<Vec<Item>
     };
     let below = band(Band::Below);
     let above = band(Band::Above);
-    let tree = band(Band::Tree);
-    let mut out = Vec::new();
+    let mut out = band(Band::Tree);
     let mut b = below.into_iter();
     let mut a = above.into_iter();
     loop {
@@ -264,7 +288,82 @@ pub fn schedule(items: &[Item], order: &[String], chunk: usize) -> Vec<Vec<Item>
         out.extend(x);
         out.extend(y);
     }
-    out.extend(tree);
+    out
+}
+
+/// Which part of a base's queue a batch belongs to, in the order they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Secured on an earlier base: likely to build again.
+    Built,
+    /// No outcome on any earlier base.
+    Untried,
+    /// A conflict or a break on an earlier base.
+    Failed,
+    /// A remembered break known to hold: built once per base all the same, after everything else,
+    /// for a cure the memory cannot see.
+    Known,
+}
+
+impl Stage {
+    /// Whether the commits of the stage have failed before.
+    fn is_retry(self) -> bool {
+        matches!(self, Stage::Failed | Stage::Known)
+    }
+}
+
+/// Commits stacked and built together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Batch {
+    pub stage: Stage,
+    pub items: Vec<Item>,
+}
+
+/// The queue for a new base: what an earlier base secured, `chunk` at a time, the reverts
+/// and then the picks, oldest first; what has no outcome yet, as `schedule` orders it; and what failed, one
+/// commit at a time, since a likely breaker costs one build alone and a search in a batch.
+/// `before` is the newest outcome of each commit on earlier bases (`earlier`), `order` as in
+/// `schedule`.
+pub fn queue(
+    items: &[Item],
+    order: &[String],
+    chunk: usize,
+    before: &HashMap<String, Verdict>,
+) -> Vec<Batch> {
+    let (mut built, mut untried, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    for i in items {
+        match before.get(&i.sha) {
+            Some(Verdict::Secured | Verdict::Present) => built.push(i.clone()),
+            Some(Verdict::Conflict | Verdict::Breaks) => failed.push(i.clone()),
+            None => untried.push(i.clone()),
+        }
+    }
+    let pos = |i: &Item| order.iter().position(|s| *s == i.sha).unwrap_or(usize::MAX);
+    let in_order = |mut v: Vec<Item>| {
+        // As in `schedule`: reverts from the newest, then picks from the oldest.
+        v.sort_by_key(|i| match i.band {
+            Band::Tree => (false, pos(i)),
+            _ => (true, usize::MAX - pos(i)),
+        });
+        v
+    };
+    let batches =
+        |stage, groups: Vec<Vec<Item>>| groups.into_iter().map(move |items| Batch { stage, items });
+    let chunks = |v: Vec<Item>, n: usize| v.chunks(n.max(1)).map(<[Item]>::to_vec).collect();
+    batches(Stage::Built, chunks(in_order(built), chunk))
+        .chain(batches(Stage::Untried, schedule(&untried, order, chunk)))
+        .chain(batches(Stage::Failed, chunks(in_order(failed), 1)))
+        .collect()
+}
+
+/// The newest outcome of each commit on the bases other than `base`.
+fn earlier(repo: &Path, base: &str) -> HashMap<String, Verdict> {
+    let mut out = HashMap::new();
+    for p in other_bases(repo, base) {
+        for o in p.outcomes {
+            out.entry(o.item.sha).or_insert(o.verdict);
+        }
+    }
     out
 }
 
@@ -296,6 +395,9 @@ pub struct Config {
     /// How often an idle worker pulls the vulns repository (`git pull --ff-only`); zero never
     /// pulls, and new records are still noticed when something else updates the checkout.
     pub vulns_pull: Duration,
+    /// How often the upstream branch is fetched from its remote (`fetch.rs`), before a pass and
+    /// while idle; zero never fetches.
+    pub upstream_fetch: Duration,
 }
 
 /// Default interval between pulls of the vulns repository by an idle worker.
@@ -345,13 +447,12 @@ fn explain_selection(cat: &Catalog, items: &[Item]) {
     );
 }
 
-/// Name the other bases with saved progress, so a worker that finds nothing on this base points at
-/// earlier work (resumed when the followed ref is back on that base).
-fn other_bases(repo: &Path, base: &str) {
-    let Ok(d) = dir(repo) else { return };
-    let Ok(entries) = std::fs::read_dir(&d) else {
-        return;
+/// The saved progress of the bases other than `base`, the last written first.
+fn other_bases(repo: &Path, base: &str) -> Vec<Progress> {
+    let Some(entries) = dir(repo).ok().and_then(|d| std::fs::read_dir(d).ok()) else {
+        return Vec::new();
     };
+    let mut found = Vec::new();
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(b12) = name
@@ -369,8 +470,20 @@ fn other_bases(repo: &Path, base: &str) {
         else {
             continue;
         };
+        let written = e.metadata().and_then(|m| m.modified()).ok();
+        found.push((written, p));
+    }
+    found.sort_by_key(|(written, _)| std::cmp::Reverse(*written));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Name the other bases with saved progress, so a worker that finds nothing on this base points at
+/// earlier work (resumed when the followed ref is back on that base).
+fn name_other_bases(repo: &Path, base: &str) {
+    for p in other_bases(repo, base) {
         println!(
-            "[secure] earlier work kept for base {b12}: {} outcomes, stack {}",
+            "[secure] earlier work kept for base {}: {} outcomes, stack {}",
+            crate::git::short(&p.base),
             p.outcomes.len(),
             crate::git::short(&p.tip)
         );
@@ -429,11 +542,9 @@ fn first_scan(
         crate::candidates::from_revs(repo, crate::candidates::RevSource::File(list))?
     };
     let present = crate::candidates::compiled_set_present(compiled);
-    let (compiled_set, generate) = if present {
-        (Some(crate::candidates::load_compiled_set(compiled)?), None)
-    } else {
-        (None, Some(compiled.to_path_buf()))
-    };
+    let compiled_set = present
+        .then(|| crate::candidates::load_compiled_set(compiled))
+        .transpose()?;
     let skip_baseline = present && crate::spine::baseline_ok(run_dir, base);
     status(
         repo,
@@ -462,7 +573,7 @@ fn first_scan(
         apply_only: true,
         stop_after_applies: Some(config::candidates()),
         compiled_set,
-        compiled_set_generate: generate,
+        compiled_set_generate: Some(compiled.to_path_buf()),
         compiled_set_optional: true,
         ignore_prefixes: Vec::new(),
         cve_index: index.cloned(),
@@ -578,7 +689,7 @@ const WATCH: Duration = Duration::from_secs(30);
 /// Where the followed ref points now, when it differs from `base`.
 fn moved(cfg: &Config, base: &str) -> Option<String> {
     let f = cfg.follow.as_deref()?;
-    let now = git::resolve(&cfg.repo, f).ok()?;
+    let now = crate::work::resolve_base(&cfg.repo, f).ok()?;
     (now != base).then_some(now)
 }
 
@@ -590,7 +701,7 @@ pub fn run(cfg: &Config) -> Result<()> {
     build::install_sigint_forwarder();
     build::install_pause_handlers();
     let repo = cfg.repo.as_path();
-    let mut base = git::resolve(repo, &cfg.base_rev)
+    let mut base = crate::work::resolve_base(repo, &cfg.base_rev)
         .with_context(|| format!("resolving base {}", cfg.base_rev))?;
     let dir = dir(repo)?;
     std::fs::create_dir_all(dir.join("logs"))?;
@@ -611,6 +722,11 @@ pub fn run(cfg: &Config) -> Result<()> {
     loop {
         std::fs::write(&pid_file, format!("{} {base}\n", std::process::id()))?;
         crate::control::update(|s| s.base = base.clone());
+        if let Some(note) = fetch_upstream(cfg, "fetching the upstream") {
+            println!("[secure] {note}");
+        }
+        // Read before the pass: a move while it runs is new work for the next one.
+        let upstream = upstream_at(cfg);
         let scan = cfg.first_scan && scanned.as_deref() != Some(base.as_str());
         match run_base(cfg, &base, scan)? {
             End::Moved(next) => {
@@ -626,7 +742,7 @@ pub fn run(cfg: &Config) -> Result<()> {
             End::Stopped => return Ok(()),
             End::Rescan => scanned = Some(base.clone()),
             End::Done if cfg.once => return Ok(()),
-            End::Done => match idle(cfg, &base) {
+            End::Done => match idle(cfg, &base, upstream) {
                 Wake::Stop => return Ok(()),
                 Wake::Moved(next) => base = next,
                 Wake::NewRecords => {}
@@ -641,8 +757,8 @@ enum Wake {
     Stop,
     /// The followed ref moved to this commit.
     Moved(String),
-    /// The CVE records (vulns checkout) or the compiled set changed: the same base is surveyed
-    /// again and anything new is stacked.
+    /// The CVE records (vulns checkout), the compiled set or the upstream changed: the same base is
+    /// surveyed again and anything new is stacked.
     NewRecords,
 }
 
@@ -658,8 +774,36 @@ fn inputs(cfg: &Config) -> (Option<String>, Option<std::time::SystemTime>) {
     (vulns, compiled)
 }
 
-/// Pull the vulns repository (fast-forward only). The kernel repository is never fetched or
-/// pulled: its branches move only by the user's hand.
+/// The commit the upstream is on.
+fn upstream_at(cfg: &Config) -> Option<String> {
+    git::resolve_upstream(&cfg.repo, &cfg.upstream)
+        .ok()
+        .map(|(_, sha)| sha)
+}
+
+/// Fetch the upstream branch when its interval has passed, with `doing` as the status meanwhile.
+/// Returns what to say about it; `None` when nothing was fetched.
+fn fetch_upstream(cfg: &Config, doing: &str) -> Option<String> {
+    use crate::fetch::Fetched;
+    // The name the time is kept under is the resolved one, as in `fetch::refresh`.
+    let (name, _) = git::resolve_upstream(&cfg.repo, &cfg.upstream).ok()?;
+    if !crate::fetch::due(&cfg.repo, &name, cfg.upstream_fetch) {
+        return None;
+    }
+    status(&cfg.repo, doing);
+    match crate::fetch::refresh(&cfg.repo, &name, &build::interrupted) {
+        Ok(Fetched::NoRemote | Fetched::Busy) => None,
+        Ok(Fetched::Current | Fetched::Moved { .. }) => {
+            Some(format!("upstream fetched {}", clock()))
+        }
+        Err(e) => {
+            println!("[secure] {name} was not fetched: {e}");
+            Some(format!("upstream fetch failed {}", clock()))
+        }
+    }
+}
+
+/// Pull the vulns repository (fast-forward only).
 fn pull_vulns(cfg: &Config) -> std::result::Result<(), String> {
     crate::gate::pull_ff(&cfg.vulns_dir)
 }
@@ -673,8 +817,9 @@ fn clock() -> String {
 }
 
 /// Idle after a finished pass: every `WATCH` look at the followed ref and at the inputs; every
-/// `cfg.vulns_pull` pull the vulns repository. Returns when there is work again, or on a stop.
-fn idle(cfg: &Config, base: &str) -> Wake {
+/// `cfg.vulns_pull` pull the vulns repository, and every `cfg.upstream_fetch` fetch the upstream.
+/// `upstream` is the commit the finished pass read. Returns when there is work again, or on a stop.
+fn idle(cfg: &Config, base: &str, upstream: Option<String>) -> Wake {
     let repo = cfg.repo.as_path();
     let seen = inputs(cfg);
     let head = status_head(repo);
@@ -684,6 +829,7 @@ fn idle(cfg: &Config, base: &str) -> Wake {
         .map_or(String::new(), |f| format!(", watching {f}"));
     let mut last_pull: Option<Instant> = None;
     let mut pulled = String::new();
+    let mut fetched = String::new();
     loop {
         let due =
             !cfg.vulns_pull.is_zero() && last_pull.is_none_or(|t| t.elapsed() >= cfg.vulns_pull);
@@ -697,16 +843,22 @@ fn idle(cfg: &Config, base: &str) -> Wake {
                 }
             };
         }
-        status_as(repo, &format!("{head}; idle{watch}{pulled}"), true);
+        if let Some(note) = fetch_upstream(cfg, &format!("{head}; fetching the upstream")) {
+            fetched = format!(", {note}");
+        }
+        status_as(repo, &format!("{head}; idle{watch}{pulled}{fetched}"), true);
+        if upstream_at(cfg) != upstream {
+            println!("[secure] the upstream moved; surveying again");
+            return Wake::NewRecords;
+        }
         if inputs(cfg) != seen {
             println!("[secure] new CVE records or compiled set; surveying again");
             return Wake::NewRecords;
         }
-        let tick = if cfg.vulns_pull.is_zero() {
-            WATCH
-        } else {
-            WATCH.min(cfg.vulns_pull)
-        };
+        let tick = [cfg.vulns_pull, cfg.upstream_fetch]
+            .into_iter()
+            .filter(|d| !d.is_zero())
+            .fold(WATCH, Duration::min);
         let mut waited = Duration::ZERO;
         while waited < tick && !build::interrupted() {
             std::thread::sleep(Duration::from_millis(500));
@@ -811,7 +963,10 @@ fn run_base(cfg: &Config, base: &str, scan: bool) -> Result<End> {
             }
         }
     }
-    let items = select(&cat);
+    // A commit the user left out is not brought back by the worker (docs/verbs.md L5).
+    let left = crate::leave_out::keys(repo)?;
+    let mut items = select(&cat);
+    items.retain(|i| !left.contains(&(i.sha.clone(), i.way)));
     explain_selection(&cat, &items);
     // The reverts in the order to revert them (`export::order_reverts`: newest first, a commit
     // built on another before it), then the upstream rows newest first for the picks.
@@ -861,7 +1016,7 @@ fn run_base(cfg: &Config, base: &str, scan: bool) -> Result<End> {
         return Ok(End::Done);
     }
     if left.is_empty() {
-        other_bases(repo, &base);
+        name_other_bases(repo, &base);
         let (s, n) = cve_counts(&items, &progress);
         counts(s, n);
         let watch = cfg
@@ -871,11 +1026,14 @@ fn run_base(cfg: &Config, base: &str, scan: bool) -> Result<End> {
         status(repo, &format!("{s}/{n} CVEs secured; done{watch}"));
         return Ok(End::Done);
     }
-    let batches = schedule(&left, &order, cfg.chunk);
+    let mut batches = VecDeque::from(queue(&left, &order, cfg.chunk, &earlier(repo, &base)));
+    let mut total = batches.len();
+    let mut n = 0usize;
     let wt = Worktree::keep(repo, &dir.join("worktree"), &progress.tip)?;
     let mut builds = 0usize;
     let mut end = End::Done;
-    for (n, batch) in batches.iter().enumerate() {
+    while let Some(batch) = batches.pop_front() {
+        n += 1;
         build::wait_while_paused();
         if !wait_for_disk(repo, cfg.disk_min) || build::interrupted() {
             end = End::Stopped;
@@ -886,21 +1044,37 @@ fn run_base(cfg: &Config, base: &str, scan: bool) -> Result<End> {
             break;
         }
         let (s, all_cves) = cve_counts(&items, &progress);
-        let band = match batch[0].band {
-            Band::Below => "below the mark",
-            Band::Above => "above the mark",
-            Band::Tree => "reverts",
+        let kind = match (batch.stage, batch.items[0].band) {
+            (Stage::Built, _) => "built on an earlier base",
+            (Stage::Failed, _) => "tried again from an earlier base",
+            (Stage::Known, _) => "remembered break, tried once more",
+            (Stage::Untried, Band::Below) => "below the mark",
+            (Stage::Untried, Band::Above) => "above the mark",
+            (Stage::Untried, Band::Tree) => "reverts",
         };
         status(
             repo,
             &format!(
-                "{s}/{all_cves} CVEs secured; batch {}/{} ({} commits, {band})",
-                n + 1,
-                batches.len(),
-                batch.len()
+                "{s}/{all_cves} CVEs secured; batch {n}/{total} ({} commits, {kind})",
+                batch.items.len()
             ),
         );
-        if secure_batch(cfg, &wt, &base, &mut progress, batch, &mut builds)? {
+        let mut known = Vec::new();
+        if secure_batch(
+            cfg,
+            &wt,
+            &base,
+            &mut progress,
+            &batch,
+            &mut builds,
+            &mut known,
+        )? {
+            // Remembered breaks go to the end of the queue, one commit at a time.
+            total += known.len();
+            batches.extend(known.into_iter().map(|i| Batch {
+                stage: Stage::Known,
+                items: vec![i],
+            }));
             save(repo, &progress)?;
             if progress.tip != base {
                 crate::gate::place_branch(repo, BRANCH, &progress.tip, "secure")?.ok()?;
@@ -937,110 +1111,99 @@ fn run_base(cfg: &Config, base: &str, scan: bool) -> Result<End> {
     Ok(end)
 }
 
-/// Stack one batch on `progress.tip` and build it, bisecting out breakers. Records an outcome for
-/// every item and moves the tip. Returns false when stopped (interrupt or timeout) before the
-/// batch was settled; nothing of the batch is recorded then.
+/// Stack one batch on `progress.tip` and build it, dropping breakers, with the breaker search, the
+/// apply step and the memory of breaks the integrate uses (`stack::build_dropping_breakers`).
+/// Records an outcome for every item and moves the tip; an item left out for a remembered break
+/// goes to `deferred` instead, unless the batch ignores the memory. Returns false when stopped
+/// (interrupt or timeout) before the batch was settled; nothing of the batch is recorded then.
 fn secure_batch(
     cfg: &Config,
     wt: &Worktree,
     base: &str,
     progress: &mut Progress,
-    batch: &[Item],
+    batch: &Batch,
     builds: &mut usize,
+    deferred: &mut Vec<Item>,
 ) -> Result<bool> {
+    let find = |sha: &str| batch.items.iter().find(|i| i.sha == sha);
+    let message = |sha: &str| {
+        let (way, cves) = find(sha).map_or((Way::Pick, &[][..]), |i| (i.way, &i.cves[..]));
+        let note = crate::export::cve_note(way, cves, cves);
+        crate::export::commit_message(&cfg.repo, sha, way, note.as_deref())
+    };
+    let outcome = |item: &Item, verdict: Verdict| Outcome {
+        item: item.clone(),
+        verdict,
+        files: Vec::new(),
+        excerpt: String::new(),
+        note: String::new(),
+        again: batch.stage.is_retry(),
+    };
     let mut outcomes: Vec<Outcome> = Vec::new();
+    let mut known: Vec<Item> = Vec::new();
+    // How a commit that joined the stack other than by a clean pick was applied.
+    let mut notes: HashMap<String, String> = HashMap::new();
+    let mut leave = |sha: &str, how: Left| {
+        let Some(item) = find(sha) else { return };
+        outcomes.push(match how {
+            Left::Empty | Left::Included(_) => outcome(item, Verdict::Present),
+            Left::Dropped(Reason::Conflict { files, .. }) => Outcome {
+                files,
+                ..outcome(item, Verdict::Conflict)
+            },
+            Left::Dropped(Reason::Breaks { excerpt, .. }) => Outcome {
+                excerpt,
+                ..outcome(item, Verdict::Breaks)
+            },
+            Left::Dropped(Reason::Known(_)) => return known.push(item.clone()),
+        });
+    };
+
     git::reset_to(wt.path(), &progress.tip)?;
-    // The items on the stack above the tip, with the commit each made.
-    let mut stacked: Vec<(Item, String)> = Vec::new();
-    stack(cfg, wt, batch, &mut stacked, &mut outcomes)?;
-    loop {
-        if stacked.is_empty() {
-            break;
+    let memory = match batch.stage {
+        Stage::Known => Memory::Ignore,
+        _ => Memory::Use,
+    };
+    let mut applied: Vec<Applied> = Vec::new();
+    for item in &batch.items {
+        let msg = message(&item.sha)?;
+        let step = stack::apply_as(wt.path(), &mut applied, &item.sha, item.way, &msg, memory)?;
+        if let Some((_, note)) = step.note() {
+            notes.insert(item.sha.clone(), note);
         }
-        build::wait_while_paused();
-        *builds += 1;
-        match build(cfg, wt, base, &format!("secure-{builds}"))? {
-            (BuildOutcome::Ok, _) => {
-                for (item, _) in stacked.drain(..) {
-                    outcomes.push(Outcome {
-                        item,
-                        verdict: Verdict::Secured,
-                        files: Vec::new(),
-                        excerpt: String::new(),
-                    });
-                }
-                break;
-            }
-            (BuildOutcome::Failed { .. }, log) => {
-                // Bisect: prefix `lo` builds (the tip), prefix `hi` does not.
-                let (mut lo, mut hi, mut bad_log) = (0usize, stacked.len(), log);
-                while hi - lo > 1 {
-                    let mid = (lo + hi) / 2;
-                    git::reset_to(wt.path(), &stacked[mid - 1].1)?;
-                    build::wait_while_paused();
-                    *builds += 1;
-                    match build(cfg, wt, base, &format!("secure-{builds}"))? {
-                        (BuildOutcome::Ok, _) => lo = mid,
-                        (BuildOutcome::Failed { .. }, l) => {
-                            hi = mid;
-                            bad_log = l;
-                        }
-                        _ => return Ok(false),
-                    }
-                }
-                let breaker = stacked[hi - 1].0.clone();
-                outcomes.push(Outcome {
-                    item: breaker,
-                    verdict: Verdict::Breaks,
-                    files: Vec::new(),
-                    excerpt: build::error_excerpt(&bad_log, 8),
-                });
-                let rest: Vec<Item> = stacked[hi..].iter().map(|(i, _)| i.clone()).collect();
-                stacked.truncate(lo);
-                let at = stacked
-                    .last()
-                    .map_or(progress.tip.clone(), |(_, c)| c.clone());
-                git::reset_to(wt.path(), &at)?;
-                stack(cfg, wt, &rest, &mut stacked, &mut outcomes)?;
-            }
-            _ => return Ok(false),
+        if let Some(how) = step.left() {
+            leave(&item.sha, how);
         }
     }
+    let end = stack::build_dropping_breakers(
+        wt.path(),
+        &progress.tip,
+        &mut applied,
+        EXCERPT_LINES,
+        |_, _| {
+            build::wait_while_paused();
+            *builds += 1;
+            build(cfg, wt, base, &format!("secure-{builds}"))
+        },
+        message,
+        |sha, how| {
+            leave(sha, how);
+            Ok(())
+        },
+    )?;
+    if end != stack::End::Built {
+        return Ok(false);
+    }
+    outcomes.extend(applied.iter().filter_map(|a| {
+        Some(Outcome {
+            note: notes.remove(&a.source).unwrap_or_default(),
+            ..outcome(find(&a.source)?, Verdict::Secured)
+        })
+    }));
     progress.tip = git::worktree_head(wt.path())?;
     progress.outcomes.extend(outcomes);
+    deferred.extend(known);
     Ok(true)
-}
-
-/// Stack `items` onto the work tree in order, recording conflicts and already-present changes.
-fn stack(
-    cfg: &Config,
-    wt: &Worktree,
-    items: &[Item],
-    stacked: &mut Vec<(Item, String)>,
-    outcomes: &mut Vec<Outcome>,
-) -> Result<()> {
-    for item in items {
-        let note = crate::export::cve_note(item.way, &item.cves, &item.cves);
-        let msg = crate::export::commit_message(&cfg.repo, &item.sha, item.way, note.as_deref())?;
-        match git::stack_commit(wt.path(), &item.sha, item.way, &msg)? {
-            StackStep::Committed => {
-                stacked.push((item.clone(), git::worktree_head(wt.path())?));
-            }
-            StackStep::Empty => outcomes.push(Outcome {
-                item: item.clone(),
-                verdict: Verdict::Present,
-                files: Vec::new(),
-                excerpt: String::new(),
-            }),
-            StackStep::Conflict { files } => outcomes.push(Outcome {
-                item: item.clone(),
-                verdict: Verdict::Conflict,
-                files,
-                excerpt: String::new(),
-            }),
-        }
-    }
-    Ok(())
 }
 
 /// Build the work tree as it stands; the outcome and its log.
@@ -1084,145 +1247,6 @@ fn have(tool: &str) -> bool {
         .args(["-c", &format!("command -v {tool} >/dev/null 2>&1")])
         .status()
         .is_ok_and(|s| s.success())
-}
-
-/// One commit line of the secure report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReportEntry {
-    pub cve: String,
-    pub sha: String,
-    pub way: Way,
-    pub subject: String,
-    /// Why it could not be secured (conflicted files, the build error), for `NOT SECURED`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
-}
-
-/// The secure report: a header line and its sections, in order. Written as `report.txt` for
-/// people and `report.json` for the browser, which lists the commits from it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Report {
-    pub header: String,
-    pub sections: Vec<(String, Vec<ReportEntry>)>,
-}
-
-impl Report {
-    /// The report as text, each commit line prefixed by `prefix(entry)` (the browser passes its
-    /// mark column; the file has none).
-    pub fn text_with(&self, prefix: impl Fn(&ReportEntry) -> String) -> String {
-        let mut text = String::new();
-        let _ = writeln!(text, "{}", self.header);
-        for (title, entries) in &self.sections {
-            let _ = writeln!(text, "\n== {title} ({}) ==", entries.len());
-            for e in entries {
-                let way = match e.way {
-                    Way::Pick => "pick",
-                    Way::Revert => "revert",
-                };
-                let _ = write!(
-                    text,
-                    "{}  {:<16} {} {way} {}",
-                    prefix(e),
-                    e.cve,
-                    crate::git::short(&e.sha),
-                    e.subject
-                );
-                if let Some(why) = &e.why {
-                    let _ = write!(text, "  [{why}]");
-                }
-                text.push('\n');
-            }
-        }
-        text
-    }
-
-    /// Every commit the report names.
-    pub fn shas(&self) -> std::collections::BTreeSet<String> {
-        self.sections
-            .iter()
-            .flat_map(|(_, es)| es.iter().map(|e| e.sha.clone()))
-            .collect()
-    }
-}
-
-/// The report for `items` and progress `p`: the CVEs secured, those that could not be, and those
-/// not tried yet.
-pub fn report(items: &[Item], p: &Progress) -> Report {
-    let mut by_cve: BTreeMap<&str, Vec<&Item>> = BTreeMap::new();
-    for i in items {
-        for c in &i.cves {
-            by_cve.entry(c.as_str()).or_default().push(i);
-        }
-    }
-    let verdict = |sha: &str| p.outcomes.iter().find(|o| o.item.sha == sha);
-    let entry = |cve: &str, i: &Item, why: Option<String>| ReportEntry {
-        cve: cve.to_string(),
-        sha: i.sha.clone(),
-        way: i.way,
-        subject: i.subject.clone(),
-        why,
-    };
-    let (mut ok, mut bad, mut todo) = (Vec::new(), Vec::new(), Vec::new());
-    for (cve, its) in &by_cve {
-        let outs: Vec<Option<&Outcome>> = its.iter().map(|i| verdict(&i.sha)).collect();
-        if let Some(o) = outs
-            .iter()
-            .flatten()
-            .find(|o| matches!(o.verdict, Verdict::Secured | Verdict::Present))
-        {
-            ok.push(entry(cve, &o.item, None));
-        } else if outs.iter().all(Option::is_some) {
-            for o in outs.iter().flatten() {
-                let why = match o.verdict {
-                    Verdict::Conflict => format!("conflict: {}", o.files.join(", ")),
-                    _ => format!(
-                        "breaks the build: {}",
-                        o.excerpt.lines().next().unwrap_or("").trim()
-                    ),
-                };
-                bad.push(entry(cve, &o.item, Some(why)));
-            }
-        } else {
-            todo.push(entry(cve, its[0], None));
-        }
-    }
-    let header = format!(
-        "secure: base {}  {} of {} CVEs secured on {BRANCH} ({}); {} could not be; {} not tried yet",
-        crate::git::short(&p.base),
-        ok.len(),
-        by_cve.len(),
-        crate::git::short(&p.tip),
-        bad.len(),
-        todo.len()
-    );
-    let sections = [
-        ("NOT SECURED (hand work)", bad),
-        ("SECURED", ok),
-        ("NOT TRIED YET", todo),
-    ]
-    .into_iter()
-    .filter(|(_, es)| !es.is_empty())
-    .map(|(t, es)| (t.to_string(), es))
-    .collect();
-    Report { header, sections }
-}
-
-/// The report the worker last wrote (`report.json`), if any.
-pub fn load_report(repo: &Path) -> Option<Report> {
-    let text = std::fs::read_to_string(dir(repo).ok()?.join("report.json")).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-/// Rewrite `report.txt` and `report.json` (see `Report`).
-fn write_report(repo: &Path, items: &[Item], p: &Progress) -> Result<()> {
-    let r = report(items, p);
-    let d = dir(repo)?;
-    // The file keeps its two-space indent where the browser draws its mark column.
-    std::fs::write(d.join("report.txt"), r.text_with(|_| String::new()))?;
-    let tmp = d.join("report.json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&r)?)?;
-    std::fs::rename(&tmp, d.join("report.json"))?;
-    Ok(())
 }
 
 /// How `spawn_detached` starts the worker, from `BKT_DETACH`: `systemd` (a transient unit of the
@@ -1367,6 +1391,8 @@ mod streak_tests {
             verdict: v,
             files: Vec::new(),
             excerpt: String::new(),
+            note: String::new(),
+            again: false,
         }
     }
 

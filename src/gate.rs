@@ -12,9 +12,11 @@
 //   refs under `refs/toboggan/`. Refs in that namespace may be moved anywhere (they are the tool's
 //   scratch output) and deleted. Any other branch may only be created, or fast-forwarded, never moved
 //   backwards or sideways and never deleted.
-// - The only change to the checked-out branch is `merge_into_head`, which refuses a detached HEAD
+// - The checked-out branch changes only by `merge_into_head` and by `undo_head_merge`, which takes that
+//   merge off again while it is the unpushed tip. `merge_into_head` refuses a detached HEAD
 //   and an operation in progress, computes the merge from commits alone, carries uncommitted
-//   edits across, and changes nothing when the merge conflicts.
+//   edits across, keeps untracked files that are in the way (`Aside`), and changes nothing when the
+//   merge conflicts.
 // - Commits the tool creates keep the original author and author date (see `git::stack_commit`);
 //   the merge commit carries the identity of whoever ran it.
 //
@@ -24,8 +26,8 @@
 // `ci/git-gate-check.sh` counts git process spawns and ref writes outside `git.rs` and this file;
 // the build fails when the count rises above `ci/git-gate-baseline.txt`.
 
-use anyhow::{bail, Result};
-use std::path::Path;
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
 
 use crate::git;
 
@@ -47,6 +49,8 @@ pub mod ns {
     pub const PREVIEW: &str = "toboggan/squish-preview";
     /// Leaf prefix of squish results: integrate results (`toboggan/squish-<stamp>`) and the preview.
     pub const RESULT_LEAF: &str = "squish-";
+    /// Leaf prefix of the batches staged from the secure stack.
+    pub const SECURE_LEAF: &str = "secure-";
 
     /// Whether the short branch name is a batch: a `toboggan/*` branch written by exporting marks,
     /// neither a squish result, the preview, nor the integrated chain (docs/verbs.md, Terms).
@@ -55,6 +59,13 @@ pub mod ns {
             .strip_prefix(BRANCH_PREFIX)
             .is_some_and(|leaf| !leaf.starts_with(RESULT_LEAF))
             && short != CHAIN
+    }
+
+    /// Whether the short branch name is a batch staged from the secure stack.
+    pub fn is_secure_batch(short: &str) -> bool {
+        short
+            .strip_prefix(BRANCH_PREFIX)
+            .is_some_and(|leaf| leaf.starts_with(SECURE_LEAF))
     }
 
     /// Whether the short branch name is an integrate (or merge) result: `toboggan/squish-<stamp>`,
@@ -317,6 +328,12 @@ pub fn delete_tool_ref(repo: &Path, full: &str, expected: &str) -> Result<Outcom
 /// reason: the merge is made without the work tree and the edits are carried over
 /// (`merge_into_head`).
 pub fn merge_blocker(repo: &Path) -> Result<Option<String>> {
+    if let Some(t) = crate::work::testing(repo) {
+        return Ok(Some(format!(
+            "{t} is checked out, a branch of the tool's own; check out {} first",
+            crate::work::branch(repo).unwrap_or_else(|| "the work branch".into())
+        )));
+    }
     if git::head_ref(repo)?.is_none() {
         return Ok(Some(
             "no branch is checked out (detached HEAD); check out the branch to merge into".into(),
@@ -352,12 +369,114 @@ pub enum Edits {
     SetAside { stash: String, paths: Vec<String> },
 }
 
+/// Untracked files that stood where a move of the checkout puts a tracked one, kept in `dir` under
+/// their own paths. Those equal to the tracked file are not kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aside {
+    pub dir: PathBuf,
+    pub paths: Vec<String>,
+}
+
+/// What a move of the checkout did with the user's own changes in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carried {
+    pub edits: Edits,
+    pub aside: Option<Aside>,
+}
+
+impl Carried {
+    /// Nothing was in the work tree to carry.
+    const NOTHING: Carried = Carried {
+        edits: Edits::None,
+        aside: None,
+    };
+}
+
+impl Aside {
+    /// Move the untracked files of the checkout that are in the way of the files commit `new` has
+    /// and `old` lacks. `None` when there are none.
+    fn take(repo: &Path, old: &str, new: &str) -> Result<Option<Aside>> {
+        let top = git::toplevel(repo)?;
+        let mut there: Vec<String> = Vec::new();
+        for path in git::added_paths(repo, old, new)? {
+            // The file itself, or an untracked file where the path needs a directory.
+            let hit = Path::new(&path)
+                .ancestors()
+                .filter(|p| !p.as_os_str().is_empty())
+                .find(|p| std::fs::symlink_metadata(top.join(p)).is_ok_and(|m| !m.is_dir()));
+            if let Some(p) = hit.and_then(Path::to_str) {
+                if !there.iter().any(|t| t == p) {
+                    there.push(p.to_string());
+                }
+            }
+        }
+        let tracked = git::tracked(repo, &there)?;
+        there.retain(|p| !tracked.contains(p));
+        if there.is_empty() {
+            return Ok(None);
+        }
+        let dir = crate::export::stamped_dir(&git::common_dir(repo)?.join("toboggan-untracked"));
+        let mut aside = Aside {
+            dir,
+            paths: Vec::new(),
+        };
+        for p in there {
+            if let Err(e) = relocate(&top.join(&p), &aside.dir.join(&p)) {
+                aside.put_back(repo)?;
+                return Err(e);
+            }
+            aside.paths.push(p);
+        }
+        Ok(Some(aside))
+    }
+
+    /// Undo `take`, once the checkout is back where it was.
+    fn put_back(&self, repo: &Path) -> Result<()> {
+        let top = git::toplevel(repo)?;
+        for p in &self.paths {
+            relocate(&self.dir.join(p), &top.join(p))?;
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+        Ok(())
+    }
+
+    /// Drop the files the checkout has the same content of now. `None` when that is all of them.
+    fn settle(mut self, repo: &Path) -> Result<Option<Aside>> {
+        let top = git::toplevel(repo)?;
+        self.paths.retain(|p| {
+            let kept = self.dir.join(p);
+            let same = match (std::fs::read(&kept), std::fs::read(top.join(p))) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            !(same && std::fs::remove_file(&kept).is_ok())
+        });
+        if self.paths.is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            return Ok(None);
+        }
+        Ok(Some(self))
+    }
+}
+
+/// Move a file, making the directories it goes into. Nothing at `to` is overwritten.
+fn relocate(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(to).is_ok() {
+        bail!("{} exists already", to.display());
+    }
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+    }
+    std::fs::rename(from, to)
+        .with_context(|| format!("moving {} to {}", from.display(), to.display()))
+}
+
 /// A merge made by `merge_into_head`.
 #[derive(Debug, Clone)]
 pub struct HeadMerge {
     /// The merge commit, now the checked-out branch's tip.
     pub head: String,
-    pub edits: Edits,
+    pub carried: Carried,
 }
 
 /// Merge `branch` into the checked-out branch as a real merge commit carrying `message`. The
@@ -389,6 +508,56 @@ pub fn merge_into_head(repo: &Path, branch: &str, message: &str) -> Result<HeadM
         ),
     };
     let new = git::commit_tree(repo, &tree, &[&old, &tip], message)?;
+    let carried = move_head(
+        repo,
+        &into,
+        &old,
+        &new,
+        &format!("not merging {branch}"),
+        &format!("merge {branch}"),
+    )?;
+    Ok(HeadMerge { head: new, carried })
+}
+
+/// Move the checked-out branch `full` and its checkout from `old` to `new`, keeping uncommitted
+/// edits (stashed and re-applied where they are in the way) and untracked files (`Aside`). `lead`
+/// opens a refusal's message and `why` names the move in the reflog. A refusal leaves everything as
+/// it was.
+fn move_head(
+    repo: &Path,
+    full: &str,
+    old: &str,
+    new: &str,
+    lead: &str,
+    why: &str,
+) -> Result<Carried> {
+    let aside = Aside::take(repo, old, new).with_context(|| lead.to_string())?;
+    match move_edited(repo, full, old, new, lead, why) {
+        Ok(edits) => Ok(Carried {
+            edits,
+            aside: match aside {
+                Some(a) => a.settle(repo)?,
+                None => None,
+            },
+        }),
+        Err(e) => {
+            if let Some(a) = aside {
+                a.put_back(repo)?;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// `move_head` with no untracked file in the way.
+fn move_edited(
+    repo: &Path,
+    full: &str,
+    old: &str,
+    new: &str,
+    lead: &str,
+    why: &str,
+) -> Result<Edits> {
     let edited = git::edited_paths(repo)?;
     let mut edits = if edited.is_empty() {
         Edits::None
@@ -396,44 +565,135 @@ pub fn merge_into_head(repo: &Path, branch: &str, message: &str) -> Result<HeadM
         Edits::Kept(edited.len())
     };
     let mut stashed = None;
-    if let Err(why) = git::move_checkout(repo, &old, &new)? {
+    if let Err(err) = git::move_checkout(repo, old, new)? {
         if edited.is_empty() {
-            bail!("not merging {branch}: files in the way of the merge ({why})");
+            bail!("{lead}: files in the way ({err})");
         }
-        let label = format!("toboggan: uncommitted edits before merging {branch}");
+        let label = format!("toboggan: uncommitted edits before {why}");
         if !git::stash_push(repo, &label)? {
-            bail!("not merging {branch}: {why}");
+            bail!("{lead}: {err}");
         }
-        if let Err(why) = git::move_checkout(repo, &old, &new)? {
-            git::stash_restore(repo, &old)?;
-            bail!("not merging {branch}: untracked files in the way of the merge ({why})");
+        if let Err(err) = git::move_checkout(repo, old, new)? {
+            git::stash_restore(repo, old)?;
+            bail!("{lead}: untracked files in the way ({err})");
         }
         stashed = Some(label);
     }
-    if !git::update_ref_cas(
-        repo,
-        &into,
-        &new,
-        Some(&old),
-        &format!("toboggan: merge {branch}"),
-    )? {
+    if !git::update_ref_cas(repo, full, new, Some(old), &format!("toboggan: {why}"))? {
         // The branch moved underneath; put the checkout back where it was.
-        let _ = git::move_checkout(repo, &new, &old);
+        let _ = git::move_checkout(repo, new, old);
         if stashed.is_some() {
-            git::stash_restore(repo, &old)?;
+            git::stash_restore(repo, old)?;
         }
-        bail!("{short} moved while merging {branch}; nothing was merged");
+        bail!("{lead}: the branch moved meanwhile; nothing was changed");
     }
-    git::set_orig_head(repo, &old)?;
+    git::set_orig_head(repo, old)?;
     if let Some(stash) = stashed {
-        if !git::stash_restore(repo, &new)? {
+        if !git::stash_restore(repo, new)? {
             edits = Edits::SetAside {
                 stash,
                 paths: edited,
             };
         }
     }
-    Ok(HeadMerge { head: new, edits })
+    Ok(edits)
+}
+
+/// A merge commit of `ours` and `theirs`, made from commits alone and named by no ref, or the paths
+/// both change in a way that conflicts. Neither parent may hold the other.
+pub fn join(
+    repo: &Path,
+    ours: &str,
+    theirs: &str,
+    message: &str,
+) -> Result<std::result::Result<String, Vec<String>>> {
+    match git::merge_tree(repo, ours, theirs)? {
+        Ok(tree) => Ok(Ok(git::commit_tree(repo, &tree, &[ours, theirs], message)?)),
+        Err(paths) => Ok(Err(paths)),
+    }
+}
+
+/// Why the user's branch `name` cannot be fast-forwarded now, if it cannot: an operation in
+/// progress on its checkout, or a checkout in another work tree, which would be left behind.
+pub fn advance_blocker(repo: &Path, name: &str) -> Result<Option<String>> {
+    let full = ns::full(name);
+    if git::head_ref(repo)?.as_deref() == Some(full.as_str()) {
+        return merge_blocker(repo);
+    }
+    Ok(git::checked_out_branches(repo)?
+        .contains(&full)
+        .then(|| format!("{name} is checked out in another work tree; pull there")))
+}
+
+/// Fast-forward the user's branch `name` from `old` to `new`, with its checkout when it has one
+/// here (uncommitted edits kept, `move_head`). A branch that is on `new` already is left as it is;
+/// one that is on neither moved meanwhile and is refused.
+pub fn advance_branch(repo: &Path, name: &str, old: &str, new: &str, why: &str) -> Result<Carried> {
+    let full = ns::full(name);
+    let cur = git::ref_value(repo, &full)?;
+    if cur.as_deref() == Some(new) {
+        return Ok(Carried::NOTHING);
+    }
+    if cur.as_deref() != Some(old) {
+        bail!("{name} moved meanwhile; pull again");
+    }
+    if !git::is_ancestor(repo, old, new)? {
+        bail!("{} does not descend from {name}", git::short(new));
+    }
+    if let Some(why) = advance_blocker(repo, name)? {
+        bail!("{why}");
+    }
+    if git::head_ref(repo)?.as_deref() == Some(full.as_str()) {
+        return move_head(repo, &full, old, new, "not pulling", why);
+    }
+    swap(repo, &full, new, Some(old), why)?.ok()?;
+    Ok(Carried::NOTHING)
+}
+
+/// Take the merge commit `merge` off the checked-out branch: the branch moves back to the merge's
+/// first parent, uncommitted edits kept. Refused unless `merge` is the branch's tip, has two
+/// parents, and no remote-tracking branch holds it, so no commit but the merge itself leaves the
+/// branch and nobody else has it.
+pub fn undo_head_merge(repo: &Path, merge: &str) -> Result<HeadMerge> {
+    if let Some(why) = merge_blocker(repo)? {
+        bail!("not undoing the merge: {why}");
+    }
+    let Some(full) = git::head_ref(repo)? else {
+        bail!("not undoing the merge: no branch is checked out");
+    };
+    let parents = git::parents(repo, merge)?;
+    if git::head(repo)? != merge || parents.len() != 2 {
+        bail!("not undoing the merge: it is not the newest commit of the checked-out branch");
+    }
+    if let Some(r) = git::remotes_with(repo, merge)?.first() {
+        bail!("not undoing the merge: it is pushed ({r} holds it)");
+    }
+    let carried = move_head(
+        repo,
+        &full,
+        merge,
+        &parents[0],
+        "not undoing the merge",
+        &format!("undo merge {}", git::short(merge)),
+    )?;
+    Ok(HeadMerge {
+        head: parents[0].clone(),
+        carried,
+    })
+}
+
+/// Bring the branch `name` back from the attic ref `kept`, which must still hold `tip`; the attic
+/// ref is dropped once the branch exists. Refused when a branch of that name is live.
+pub fn restore_branch(repo: &Path, name: &str, kept: &str, tip: &str) -> Result<Outcome> {
+    let full = ns::full(name);
+    if !ns::is_tool_ref(&full) || !ns::is_tool_ref(kept) {
+        return Ok(refused(format!("{name} is not a toboggan branch"), None));
+    }
+    let made = create_branch(repo, name, tip, "restore from the attic")?;
+    if matches!(made, Outcome::Applied { .. }) {
+        delete_tool_ref(repo, kept, tip)?;
+    }
+    Ok(made)
 }
 
 /// Drop git's records of linked work trees whose directories are gone (`git worktree prune`).
@@ -520,8 +780,85 @@ pub fn fetch_reference(
     git::resolve(&cache, &ns::reference(name)).map_err(|e| e.to_string())
 }
 
-/// Fast-forward a side checkout the tool reads but does not own (the vulns repository). The kernel
-/// repository is never pulled or fetched. Errors carry git's last line of output.
+/// Fetch `branch` of `remote` into its remote-tracking ref `tracking`, and nothing else: no tags, no
+/// other branch, `FETCH_HEAD` untouched. The process has no terminal, so a remote that asks for a
+/// password fails instead of writing over the browser's screen. It is ended when `stop` says so or
+/// after `limit`. Errors carry git's last line of output.
+pub fn fetch_branch(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    tracking: &str,
+    limit: std::time::Duration,
+    stop: &dyn Fn() -> bool,
+) -> std::result::Result<(), String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut cmd = git::cmd(repo);
+    cmd.args(["fetch", "--no-tags", "--quiet", "--no-write-fetch-head"])
+        .arg(remote)
+        .arg(format!("+refs/heads/{branch}:{tracking}"))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st;
+        }
+        let late = started.elapsed() >= limit;
+        if late || stop() {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
+            let _ = child.wait();
+            return Err(if late {
+                format!("no answer within {} minutes", limit.as_secs() / 60)
+            } else {
+                "stopped".to_string()
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut err = Vec::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_end(&mut err);
+    }
+    let err = String::from_utf8_lossy(&err);
+    // The cause is on the first `fatal:` line; advice on access rights follows it.
+    let line = err
+        .lines()
+        .find(|l| l.starts_with("fatal: "))
+        .or_else(|| err.lines().last())
+        .unwrap_or("git fetch failed");
+    Err(line.trim_start_matches("fatal: ").to_string())
+}
+
+/// Fast-forward the local branch `name` to `tip`, the commit its remote-tracking branch is on.
+/// Refused when the branch holds commits of its own or is checked out in a work tree.
+pub fn follow_tracking(repo: &Path, name: &str, tip: &str) -> Result<Outcome> {
+    let full = ns::full(name);
+    if git::ref_value(repo, &full)?.as_deref() == Some(tip) {
+        return Ok(Outcome::NothingToDo);
+    }
+    if let Some(r) = refuse_checked_out(repo, &full)? {
+        return Ok(r);
+    }
+    place_branch(repo, name, tip, "upstream fetched")
+}
+
+/// Fast-forward a side checkout the tool reads but does not own (the vulns repository). Errors
+/// carry git's last line of output.
 pub fn pull_ff(dir: &Path) -> std::result::Result<(), String> {
     let out = git::cmd(dir)
         .args(["pull", "--ff-only", "--quiet"])

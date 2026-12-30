@@ -374,6 +374,9 @@ fn integrate_key_builds_the_marks_in_a_child() {
     key(app, KeyCode::Char('j'));
     key(app, KeyCode::Char('k'));
     assert!(screen(app).contains("integrate toboggan/"));
+    // q neither closes the view nor quits the browser under it.
+    assert_eq!(key(app, KeyCode::Char('q')), Outcome::Continue);
+    assert!(screen(app).contains("integrate toboggan/"));
     // h opens the related popup with the view kept beside it (or says nothing is related).
     key(app, KeyCode::Char('h'));
     assert!(screen(app).contains("integrate toboggan/"));
@@ -451,8 +454,12 @@ fn pickers_filter_states_and_switch_upstream() {
     );
     key(app, KeyCode::Char('x'));
 
-    // Tab, type, Enter: the upstream side is re-read for the chosen branch.
+    // Tab, /, type, Enter: the upstream side is re-read for the chosen branch. Letters search only
+    // after /.
     key(app, KeyCode::Tab);
+    key(app, KeyCode::Char('s'));
+    assert!(screen(app).contains("Upstream branch  (/ filter"));
+    key(app, KeyCode::Char('/'));
     for c in "short".chars() {
         key(app, KeyCode::Char(c));
     }
@@ -849,6 +856,11 @@ fn integrate_drops_a_breaker_and_the_list_shows_each_outcome() {
         "{}",
         screen(&mut app)
     );
+    // h at the left edge waits for a second press; another key in between starts over.
+    key(&mut app, KeyCode::Char('h'));
+    assert!(screen(&mut app).contains("'h' again goes to the list"));
+    key(&mut app, KeyCode::Char('l'));
+    key(&mut app, KeyCode::Char('h'));
     key(&mut app, KeyCode::Char('h'));
     // The integrate report is kept after the job view is gone: o shows what it says about the
     // selected commit (found through the copy the integrate stacked for it).
@@ -867,7 +879,7 @@ fn integrate_drops_a_breaker_and_the_list_shows_each_outcome() {
     let text = screen(&mut app);
     assert!(text.contains("newest first"), "{text}");
     assert!(text.contains("integrate"), "{text}");
-    typed_raw(&mut app, "breaking");
+    typed_raw(&mut app, "/breaking");
     assert!(
         screen(&mut app).contains("breaking_"),
         "{}",
@@ -875,22 +887,32 @@ fn integrate_drops_a_breaker_and_the_list_shows_each_outcome() {
     );
     key(&mut app, KeyCode::Enter);
     let text = screen(&mut app);
-    assert!(text.contains("h again back to the reports"), "{text}");
-    // The first h hands the focus back to the list with the report kept; the second returns to
-    // the picker.
+    assert!(text.contains("'Esc' back to the reports"), "{text}");
+    // The second h at the left edge goes to the list with the report kept; h there opens the
+    // related popup, which h does not close; Esc closes the popup, then the report, back to the
+    // picker.
     key(&mut app, KeyCode::Char('h'));
-    assert!(screen(&mut app).contains("h again back to the reports"));
-    assert!(!screen(&mut app).contains("newest first: breaking_"));
     key(&mut app, KeyCode::Char('h'));
+    assert!(screen(&mut app).contains("'Esc' back to the reports"));
+    assert!(!screen(&mut app).contains("newest first: breaking"));
+    key(&mut app, KeyCode::Char('h'));
+    key(&mut app, KeyCode::Char('h'));
+    assert!(screen(&mut app).contains("Around"));
+    key(&mut app, KeyCode::Esc);
+    assert!(!screen(&mut app).contains("Around"));
+    assert_eq!(app.handle_key(KeyCode::Esc.into()), Outcome::Continue);
     let t = screen(&mut app);
-    assert!(t.contains("newest first: breaking_"), "{t}");
-    typed_raw(&mut app, "zzz-nothing");
+    assert!(t.contains("newest first: breaking  (/ search"), "{t}");
+    typed_raw(&mut app, "/zzz-nothing");
     // Two reports: the integrate's and that of the sweep it started.
     assert!(
         screen(&mut app).contains("Reports 0/2"),
         "{}",
         screen(&mut app)
     );
+    // Esc ends the search, then closes the picker.
+    key(&mut app, KeyCode::Esc);
+    assert!(screen(&mut app).contains("Reports 2/2, newest first  (/ search"));
     key(&mut app, KeyCode::Esc);
     assert!(!screen(&mut app).contains("newest first"));
 
@@ -921,15 +943,42 @@ fn integrate_drops_a_breaker_and_the_list_shows_each_outcome() {
     key(&mut app, KeyCode::Char('k'));
     key(&mut app, KeyCode::Enter);
     let text = screen(&mut app);
-    assert!(text.contains("h again back to the popup"), "{text}");
-    key(&mut app, KeyCode::Char('h'));
-    assert!(!screen(&mut app).contains("Around"));
-    key(&mut app, KeyCode::Char('h'));
+    assert!(text.contains("'Esc' back to the popup"), "{text}");
+    key(&mut app, KeyCode::Esc);
     let text = screen(&mut app);
     assert!(text.contains("Around"), "{text}");
     assert!(text.contains("Enter collapses"), "{text}");
+    // The report opened again: h only scrolls until the left edge is reached, the next h goes to the
+    // list, and the report stays until the cursor moves to another commit.
+    key(&mut app, KeyCode::Char('k'));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('l'));
+    screen(&mut app);
+    key(&mut app, KeyCode::Char('h'));
+    assert!(screen(&mut app).contains("'h' again goes to the list"));
+    key(&mut app, KeyCode::Char('h'));
+    assert!(screen(&mut app).contains("'Esc' back to the popup"));
+    // Clearing the filter leaves the cursor on its commit, and the report with it.
+    key(&mut app, KeyCode::Char('x'));
+    assert_eq!(selected(&app), breaker);
+    assert!(screen(&mut app).contains("'Esc' back to the popup"));
+    key(&mut app, KeyCode::Char('j'));
+    if selected(&app) == breaker {
+        key(&mut app, KeyCode::Char('k'));
+    }
+    assert_ne!(selected(&app), breaker);
+    let text = screen(&mut app);
+    assert!(!text.contains("'Esc' back to the popup"), "{text}");
+    assert!(!text.contains("Around"), "{text}");
+    // h closes no window: the overview takes Esc.
+    key(&mut app, KeyCode::Char('V'));
+    let open = screen(&mut app);
+    key(&mut app, KeyCode::Char('h'));
+    assert_eq!(screen(&mut app), open);
+    assert_eq!(key(&mut app, KeyCode::Char('q')), Outcome::Continue);
+    assert!(screen(&mut app).contains("'Esc' closes the overview"));
     key(&mut app, KeyCode::Esc);
-    assert!(!screen(&mut app).contains("Around"));
+    assert_ne!(screen(&mut app), open);
     let _ = (first, third);
 }
 
@@ -1227,6 +1276,8 @@ fn corner_shows_disk_and_i_offers_secured_cve_commits() {
             verdict: toboggan::secure::Verdict::Secured,
             files: Vec::new(),
             excerpt: String::new(),
+            note: String::new(),
+            again: false,
         }],
     };
     let path = toboggan::secure::state_path(&repo, &base).unwrap();
@@ -1743,7 +1794,8 @@ fn build_breaks_again_retests_integrate_breaks_through_an_integrate() {
     app.select_catalog_index(i);
     let text = screen(&mut app);
     assert!(
-        text.contains("remembered break from 2026-12-09 16:19 UTC; S 'bu"),
+        text.contains("remembered break from 2026-12-09 16:19 UTC; S")
+            && text.contains("'build breaks again' builds it again"),
         "{text}"
     );
 
@@ -1751,7 +1803,8 @@ fn build_breaks_again_retests_integrate_breaks_through_an_integrate() {
     key(&mut app, KeyCode::Char('S'));
     let text = screen(&mut app);
     assert!(
-        line_with(&text, "build breaks again").contains(" 1  [x] redo"),
+        text.lines()
+            .any(|l| l.contains("build breaks again") && l.contains(" 1  [x] redo")),
         "{text}"
     );
     app.start_sweep(toboggan::browse::SweepScope::Breaks)
@@ -1781,20 +1834,21 @@ fn a_held_space_is_one_undo_step_and_marks_tree_commits_for_revert() {
     let mut fx = fixture();
     let app = &mut fx.app;
     // From the base down into the tree history: three presses in a row, as key repeat sends them.
+    // The third lands on the first commit of the history, which is not a commit to revert.
     key(app, KeyCode::Char('b'));
     for _ in 0..3 {
         key(app, KeyCode::Char(' '));
     }
-    assert_eq!(app.marks().len(), 3);
+    assert_eq!(app.marks().len(), 2);
     assert_eq!(app.marks().get(&fx.base), Some(&Direction::Revert));
     // A separate press after a pause is its own step.
     std::thread::sleep(std::time::Duration::from_millis(800));
     key(app, KeyCode::Char('b'));
     key(app, KeyCode::Char('k'));
     key(app, KeyCode::Char(' '));
-    assert_eq!(app.marks().len(), 4);
-    key(app, KeyCode::Char('U'));
     assert_eq!(app.marks().len(), 3);
+    key(app, KeyCode::Char('U'));
+    assert_eq!(app.marks().len(), 2);
     // The run comes back as one step, and the cursor lands on its first commit.
     key(app, KeyCode::Char('U'));
     assert!(app.marks().is_empty(), "{:?}", app.marks());
@@ -1866,4 +1920,88 @@ fn h_lists_the_commits_a_diagnosis_names_and_shows_them_all_at_once() {
     }
     key(&mut app, KeyCode::Char('x'));
     assert!(screen(&mut app).contains(&old[..12]));
+}
+
+/// The first commit of the history shows how many CVEs are recorded against it in the list only:
+/// no verdict per CVE, and nothing that offers it for revert.
+#[test]
+fn a_root_commit_shows_a_cve_count_and_no_verdicts() {
+    let fx = fixture();
+    let repo = fx._tmp.path().join("repo");
+    let vulns = fx._tmp.path().join("vulns");
+    let dir = vulns.join("cve/published/2025");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = git(&repo, &["rev-list", "--max-parents=0", &fx.base], None);
+    for cve in ["CVE-2025-0201", "CVE-2025-0202"] {
+        std::fs::write(
+            dir.join(format!("{cve}.dyad")),
+            format!("2.6.12:{root}:0:0\n"),
+        )
+        .unwrap();
+    }
+    let mut cat = Catalog::open(&repo, &fx.base, "upstream", None).unwrap();
+    cat.load_history(10).unwrap();
+    cat.set_cve_index(toboggan::annotate::CveIndex::build(&vulns).unwrap())
+        .unwrap();
+    let i = cat.rows.iter().position(|r| r.sha == root).unwrap();
+    let mut app = App::new(cat, "test-run".into()).unwrap();
+    app.select_catalog_index(i);
+    let text = screen(&mut app);
+    assert!(line_with(&text, "history one").contains("2 CVEs"), "{text}");
+    assert!(text.contains("not one to revert"), "{text}");
+    for gone in ["INTRODUCES", "CVE-REV", "introduced in the tree"] {
+        assert!(!text.contains(gone), "{gone}: {text}");
+    }
+}
+
+/// A commit whose CVE is fixed in another stable line asks for that fix in the panel, and marking a
+/// commit that holds a CVE fix for revert says what comes back.
+#[test]
+fn the_panel_advises_the_published_fix_and_a_revert_of_a_fix_warns() {
+    let fx = fixture();
+    let repo = fx._tmp.path().join("repo");
+    let vulns = fx._tmp.path().join("vulns");
+    let dir = vulns.join("cve/published/2025");
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&repo, &["checkout", "-q", "--detach", &fx.base], None);
+    let commit = |file: &str, text: &str, msg: &str| {
+        std::fs::write(repo.join(file), text).unwrap();
+        git(&repo, &["add", file], None);
+        git(&repo, &["commit", "-q", "-m", msg], None);
+        git(&repo, &["rev-parse", "HEAD"], None)
+    };
+    commit("Makefile", "VERSION = 5\nPATCHLEVEL = 10\n", "version");
+    let both = commit("both.c", "x\n", "closes one hole and opens another");
+    let fix = "5".repeat(40);
+    let write = |cve: &str, dyad: String| {
+        std::fs::write(dir.join(format!("{cve}.dyad")), dyad).unwrap();
+    };
+    write("CVE-2025-0301", format!("5.9:0:5.10.96:{both}\n"));
+    write("CVE-2025-0302", format!("5.10.96:{both}:6.1.191:{fix}\n"));
+    let mut cat = Catalog::open(&repo, "HEAD", "upstream", None).unwrap();
+    cat.load_history(10).unwrap();
+    cat.set_cve_index(toboggan::annotate::CveIndex::build(&vulns).unwrap())
+        .unwrap();
+    let i = cat.rows.iter().position(|r| r.sha == both).unwrap();
+    let mut app = App::new(cat, "test-run".into()).unwrap();
+    app.select_catalog_index(i);
+    let text = screen(&mut app);
+    assert!(
+        line_with(&text, "ADVICE").contains("backport 555555555555"),
+        "{text}"
+    );
+    assert!(text.contains("reopens CVE-2025-0301"), "{text}");
+    // Space does not take the fix out; `r` does, with a warning.
+    key(&mut app, KeyCode::Char(' '));
+    let said = app.status_text();
+    assert!(
+        said.contains("the fix for CVE-2025-0301: not marked"),
+        "{said}"
+    );
+    assert!(app.marks().is_empty());
+    app.select_catalog_index(i);
+    key(&mut app, KeyCode::Char('r'));
+    let said = app.status_text();
+    assert!(said.contains("holds the fix for CVE-2025-0301"), "{said}");
+    assert_eq!(app.marks().len(), 1);
 }

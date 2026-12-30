@@ -12,9 +12,11 @@
 // one when it is the same commit, when both record the same source (the last `(cherry picked from
 // commit X)` or `This reverts commit X.` line, see `pending::provenance`), or when their patch ids
 // match. A duplicate keeps the position of its first appearance, so nothing that depends on it moves
-// ahead of it; when the two copies differ (the same upstream commit resolved two ways), the copy from
-// the layer applied later wins and the other is recorded as the loser. Sources are never moved, so a
-// loser stays on its branch.
+// ahead of it. The reverts of all batches come before their picks, from the base back to the oldest
+// commit reverted (`reverts_first`), so a batch made later never leaves a newer commit standing on
+// an older one being reverted. When two copies of a change differ (the same upstream commit
+// resolved two ways), the copy from the layer applied later wins and the other is recorded as the
+// loser. Sources are never moved, so a loser stays on its branch.
 //
 // Branches far from the base are refused by construction: a branch carrying more than `max_unique`
 // commits the base lacks (the whole of android12-5.10, for instance) is excluded unless
@@ -78,6 +80,8 @@ pub struct Config {
     /// its own sha as a pick): the newest integrate's drops, which a merge takes as approved
     /// (`merge::approved_drops`).
     pub skip: HashSet<(String, Direction)>,
+    /// What to say of the changes before the replay, for the report (`reopen::Guarded::notes`).
+    pub notes: Vec<String>,
 }
 
 /// Why a commit was left out of a continued replay (the shared stack reason).
@@ -126,6 +130,10 @@ pub struct Plan {
     pub items: Vec<Item>,
     /// Commits left out because `Config::skip` names them, as (short sha, subject, branch).
     pub skipped: Vec<(String, String, String)>,
+    /// Commits the user left out (`leave_out`), as `skipped`, each change once.
+    pub left_out: Vec<(String, String, String)>,
+    /// `Config::notes`.
+    pub notes: Vec<String>,
     /// Paths touched by changes from more than one layer, with those layers: where a conflict can
     /// land.
     pub overlaps: Vec<(String, Vec<String>)>,
@@ -298,14 +306,13 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
         bail!("no branches to squish: none given and no {PREFIX}* batch branches");
     }
 
-    // Branches checked out in a work tree: the checked-out one is the base itself, and a
-    // continued run must not retire any of them (their HEADs would name a deleted branch).
+    // A checked-out branch that is the base itself is not a layer.
     let checked_out = git::checked_out_branches(&cfg.repo)?;
     // A base ahead of the checked-out branch (the newest integrate result) carries copies of
     // batch commits, possibly resolved another way than the batch's own copy: a commit whose
     // source the base already carries in the same direction is not replayed again (a revert of a
     // commit the base picked is a change of its own).
-    let head = git::head(&cfg.repo)?;
+    let head = crate::work::head(&cfg.repo)?;
     let carried: HashSet<(String, Direction)> = if head != base {
         git::log_range(&cfg.repo, &format!("{head}..{base}"))?
             .iter()
@@ -322,7 +329,7 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
             commits: Vec::new(),
             excluded: None,
         };
-        if checked_out.contains(&crate::gate::ns::full(&name)) {
+        if tip == base && checked_out.contains(&crate::gate::ns::full(&name)) {
             layer.excluded = Some("checked out (squished onto, not replayed)".into());
             layers.push(layer);
             continue;
@@ -358,6 +365,10 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
 
     let mut items: Vec<Item> = Vec::new();
     let mut skipped: Vec<(String, String, String)> = Vec::new();
+    // What the user left out stays out of every combine (docs/verbs.md L1).
+    let leave = crate::leave_out::keys(&cfg.repo)?;
+    let mut left_out: Vec<(String, String, String)> = Vec::new();
+    let mut left_seen: HashSet<(String, Direction)> = HashSet::new();
     let mut by_sha: HashMap<String, usize> = HashMap::new();
     let mut by_source: HashMap<(String, bool), usize> = HashMap::new();
     let mut by_patch: HashMap<String, usize> = HashMap::new();
@@ -385,6 +396,13 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
             let msg = git::message(&cfg.repo, sha)?;
             let source = crate::pending::provenance(&msg).map(|(s, d)| (s, d == Direction::Pick));
             let key = crate::pending::change_of(&msg, sha);
+            if leave.contains(&key) {
+                if left_seen.insert(key) {
+                    let c = git::describe(&cfg.repo, sha)?;
+                    left_out.push((c.short, c.subject, layer.branch.clone()));
+                }
+                continue;
+            }
             if cfg.skip.contains(&key) {
                 let c = git::describe(&cfg.repo, sha)?;
                 skipped.push((c.short, c.subject, layer.branch.clone()));
@@ -399,11 +417,15 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
                 Some(i) => {
                     let identical = pid.is_some() && patch(&items[i].sha)? == pid;
                     by_sha.insert(sha.clone(), i);
-                    if identical {
+                    // A built result's version is the one a build passed (conflicts resolved): a
+                    // batch's own copy does not displace it, whatever the direction.
+                    let settled = crate::gate::ns::is_result(&items[i].branch)
+                        && !crate::gate::ns::is_result(&layer.branch);
+                    if identical || settled {
                         items[i].copies.push(Copy {
                             branch: layer.branch.clone(),
                             sha: sha.clone(),
-                            identical: true,
+                            identical,
                         });
                     } else {
                         // A later layer wins: its copy takes the slot, the earlier is the loser.
@@ -443,6 +465,8 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
         }
     }
 
+    reverts_first(&cfg.repo, &base, &mut items)?;
+
     let mut touched: HashMap<String, Vec<String>> = HashMap::new();
     for item in &items {
         for path in git::changed_paths(&cfg.repo, &item.sha)? {
@@ -462,8 +486,77 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
         layers,
         items,
         skipped,
+        left_out,
+        notes: cfg.notes.clone(),
         overlaps,
     })
+}
+
+/// Move the reverts of the batches ahead of their picks, ordered across batches from `base` back to
+/// the oldest commit reverted (`export::order_reverts`). A built result's commits keep their place:
+/// it is replayed first, as the build passed it. So does a revert of a commit one of the batches
+/// picks, which has nothing to undo before that pick.
+fn reverts_first(repo: &Path, base: &str, items: &mut Vec<Item>) -> Result<()> {
+    let from_batch = |it: &Item| !crate::gate::ns::is_result(&it.branch);
+    let mut changes = Vec::with_capacity(items.len());
+    for it in items.iter() {
+        changes.push(crate::pending::change_of(
+            &git::message(repo, &it.sha)?,
+            &it.sha,
+        ));
+    }
+    let picked: HashSet<&str> = items
+        .iter()
+        .zip(&changes)
+        .filter(|(it, (_, d))| from_batch(it) && *d == Direction::Pick)
+        .flat_map(|(it, (s, _))| {
+            let copies = it.copies.iter().map(|c| c.sha.as_str());
+            [it.sha.as_str(), s.as_str()].into_iter().chain(copies)
+        })
+        .collect();
+    let mut moved: HashMap<String, usize> = HashMap::new();
+    let mut sources = Vec::new();
+    for (i, (it, (source, d))) in items.iter().zip(&changes).enumerate() {
+        if *d != Direction::Revert || !from_batch(it) {
+            continue;
+        }
+        // A commit this repository does not hold cannot be placed; its revert stays where it is.
+        if picked.contains(source.as_str()) || git::resolve(repo, source).is_err() {
+            continue;
+        }
+        if moved.insert(source.clone(), i).is_none() {
+            sources.push(source.clone());
+        }
+    }
+    // A single batch keeps its own order, which is this one already (`export::run`). One staged from
+    // the secure stack is in the order the worker came to its commits.
+    let batches: HashSet<&str> = items
+        .iter()
+        .filter(|it| from_batch(it))
+        .map(|it| it.branch.as_str())
+        .collect();
+    let ordered = batches.len() < 2 && !batches.iter().any(|b| crate::gate::ns::is_secure_batch(b));
+    if sources.is_empty() || ordered {
+        return Ok(());
+    }
+    let sources = crate::export::order_reverts(repo, base, &sources)?;
+    let order: Vec<usize> = sources.iter().map(|s| moved[s]).collect();
+    let first = items.iter().position(from_batch).unwrap_or(0);
+    let rest = |r: std::ops::Range<usize>| r.filter(|i| !order.contains(i)).collect::<Vec<_>>();
+    let all: Vec<usize> = rest(0..first)
+        .into_iter()
+        .chain(order.iter().copied())
+        .chain(rest(first..items.len()))
+        .collect();
+    let mut old: Vec<Option<Item>> = std::mem::take(items).into_iter().map(Some).collect();
+    items.extend(all.into_iter().filter_map(|i| old[i].take()));
+    Ok(())
+}
+
+/// The name of a new result: `toboggan/squish-<stamp>`.
+pub fn new_result_name() -> String {
+    let stamp = crate::export::stamped_dir(Path::new(""));
+    crate::gate::ns::branch(&format!("squish-{}", stamp.display()))
 }
 
 /// The run directory for squishing into `into`.
@@ -472,6 +565,14 @@ pub fn run_dir(repo: &Path, into: &str) -> Result<PathBuf> {
         .join("benos-kernel-tool")
         .join("squish")
         .join(into.replace('/', "_")))
+}
+
+/// The newest report of a squish without per-commit records (the preview's) run as a job (`job.rs`).
+pub fn preview_report(repo: &Path) -> Result<PathBuf> {
+    Ok(git::common_dir(repo)?
+        .join("benos-kernel-tool")
+        .join("squish")
+        .join("browser-report.txt"))
 }
 
 /// The file in a squish run directory naming the commit its build compiled successfully.
@@ -533,6 +634,30 @@ fn retire_superseded(repo: &Path, into: &str, head: &str) -> Result<()> {
     Ok(())
 }
 
+/// Retire each result the combine `out` replayed as a layer (`merge::combine_base`): `out`'s
+/// branch replaces it, though it does not descend from it. A result is kept live when a commit
+/// replayed from it was dropped, since no batch need hold that commit, and when the run halted.
+/// Returns those retired.
+pub fn retire_replaced(repo: &Path, out: &Outcome) -> Result<Vec<String>> {
+    if out.halt.is_some() {
+        return Ok(Vec::new());
+    }
+    let replaced: Vec<String> = out
+        .plan
+        .layers
+        .iter()
+        .filter(|l| l.excluded.is_none() && crate::gate::ns::is_result(&l.branch))
+        .map(|l| l.branch.clone())
+        .filter(|b| out.branch.as_ref() != Some(b))
+        .filter(|b| {
+            !out.dropped
+                .iter()
+                .any(|(i, _)| out.plan.items[*i].branch == *b)
+        })
+        .collect();
+    crate::merge::retire(repo, &replaced)
+}
+
 /// The commit `branch`'s squish (or integrate) run built successfully, when it did: the shared
 /// build output (`shared_build_dir`) was last left holding that tree.
 pub fn built_head(repo: &Path, branch: &str) -> Option<String> {
@@ -574,6 +699,35 @@ fn shared_worktree(repo: &Path, build_dir: &Path, base: &str) -> Result<Worktree
         );
     }
     Worktree::keep(repo, &path, base)
+}
+
+/// The `Config::max_unique` used when none is given.
+pub const MAX_UNIQUE: usize = 1000;
+
+/// Build the commit `sha` by itself in the shared work tree, on behalf of the run into `into`.
+/// Returns the outcome and the log.
+pub fn build_commit(
+    repo: &Path,
+    into: &str,
+    sha: &str,
+    cmd: &str,
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<(BuildOutcome, PathBuf)> {
+    build::install_sigint_forwarder();
+    let logs = run_dir(repo, into)?.join("logs");
+    std::fs::create_dir_all(&logs).with_context(|| format!("creating {}", logs.display()))?;
+    let build_dir = shared_build_dir(repo)?;
+    let wt = shared_worktree(repo, &build_dir, sha)?;
+    if build::interrupted() {
+        return Ok((BuildOutcome::Interrupted, PathBuf::new()));
+    }
+    let log = logs.join("base.log");
+    let env = build::env(wt.path(), sha, sha, &build_dir);
+    let window = crate::progress::Window::start(&logs, "base build".to_string(), 12);
+    let built = build::run(cmd, cwd.unwrap_or(wt.path()), &env, &log, timeout)?;
+    drop(window);
+    Ok((built, log))
 }
 
 /// Plan and replay; write the branch when the replay applies and (with a build command) builds.
@@ -618,6 +772,14 @@ pub fn run(cfg: &Config) -> Result<Outcome> {
         resolved: Vec::new(),
     };
     if out.plan.items.is_empty() {
+        // The built result squish starts from holds everything already: the preview is that tree
+        // (docs/verbs.md S8).
+        if preview && out.plan.base != crate::work::head(&cfg.repo)? {
+            let base = out.plan.base.clone();
+            crate::gate::place_branch(&cfg.repo, &cfg.into, &base, "squish preview")?.ok()?;
+            out.branch = Some(cfg.into.clone());
+            out.head = Some(base);
+        }
         write_report(&out)?;
         return Ok(out);
     }
@@ -858,6 +1020,19 @@ pub fn render_plan(p: &Plan) -> String {
             let _ = writeln!(s, "  {short} {subject}  ({branch})");
         }
     }
+    if !p.left_out.is_empty() {
+        let _ = writeln!(
+            s,
+            "\nleft out of every stack ({}; `toboggan put-back` takes one in again):",
+            p.left_out.len()
+        );
+        for (short, subject, branch) in &p.left_out {
+            let _ = writeln!(s, "  {short} {subject}  ({branch})");
+        }
+    }
+    if !p.notes.is_empty() {
+        let _ = writeln!(s, "\n{}", p.notes.join("\n"));
+    }
     let dupes: usize = p.items.iter().map(|i| i.copies.len()).sum();
     let _ = writeln!(
         s,
@@ -1079,17 +1254,38 @@ pub fn render(o: &Outcome) -> String {
             let _ = writeln!(s, "STOPPED: interrupted; nothing was written.");
         }
         None => match (&o.branch, &o.head) {
+            (Some(b), Some(h)) if o.plan.items.is_empty() => {
+                let _ = writeln!(
+                    s,
+                    "OK: the newest result holds everything staged{}; {b} is that result ({}).\n  \
+                     next: check it out to build and boot it, or merge the result ('M').",
+                    if o.plan.skipped.is_empty() {
+                        ""
+                    } else {
+                        ", but for the commits left out above"
+                    },
+                    crate::git::short(h)
+                );
+            }
             (Some(b), Some(h)) => {
                 let verified = if o.built {
                     "applies and builds"
                 } else {
                     "applies (not built: no build command)"
                 };
+                let next = if b == crate::gate::ns::PREVIEW {
+                    "check it out to build and boot it. It is a test branch: nothing is merged, \
+                     and `toboggan merge` takes built results only"
+                        .to_string()
+                } else {
+                    format!(
+                        "`toboggan merge {b}` into the checked-out branch, or delete it to undo"
+                    )
+                };
                 let _ = writeln!(
                     s,
                     "OK: {applied} commit(s) on {} {verified}{dropped_note}; written as branch {b} \
-                     ({}).\n  next: `toboggan merge {b}` into the checked-out branch, or delete it \
-                     to undo.",
+                     ({}).\n  next: {next}.",
                     crate::git::short(&o.plan.base),
                     crate::git::short(h)
                 );
@@ -1119,7 +1315,10 @@ pub fn render(o: &Outcome) -> String {
                 };
             }
             _ => {
-                let _ = writeln!(s, "nothing to replay: the base already holds every change.");
+                let _ = writeln!(
+                    s,
+                    "nothing to replay: the base holds every change not left out."
+                );
             }
         },
     }

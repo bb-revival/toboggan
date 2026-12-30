@@ -99,6 +99,7 @@ fn stacked_series_applies_with_git_am() {
         out_dir: r.out.clone(),
         independent: false,
         cves: None,
+        may_reopen: Default::default(),
         branch: None,
     };
     let e = export::run(&cfg).unwrap();
@@ -167,6 +168,7 @@ fn conflicts_are_recorded_and_independent_mode_isolates() {
         out_dir: r.out.clone(),
         independent: false,
         cves: None,
+        may_reopen: Default::default(),
         branch: None,
     };
     let e = export::run(&cfg).unwrap();
@@ -222,6 +224,7 @@ fn revert_reaches_a_vendor_copy_of_an_upstream_commit() {
         out_dir: tmp.path().join("out"),
         independent: false,
         cves: None,
+        may_reopen: Default::default(),
         branch: None,
     };
     let e = export::run(&cfg).unwrap();
@@ -246,6 +249,7 @@ fn branch_holds_the_stack_and_integrate_builds_it() {
         out_dir: r.out.clone(),
         independent: false,
         cves: None,
+        may_reopen: Default::default(),
         branch: Some("toboggan/t".into()),
     };
     let e = export::run(&cfg).unwrap();
@@ -325,6 +329,7 @@ fn a_revert_of_a_carried_upstream_commit_waits_for_the_tree_commits_built_on_it(
         out_dir: tmp.path().join("out"),
         independent: false,
         cves: None,
+        may_reopen: Default::default(),
         branch: None,
     };
     let e = export::run(&cfg).unwrap();

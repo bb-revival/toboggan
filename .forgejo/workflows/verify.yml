@@ -1,9 +1,29 @@
 name: verify
 
+# Forgejo's API lists runs but serves no logs, so each run stores its own as an asset of the
+# `ci-logs` release (ci/publish-log.sh), where a token can read it: `repotool.sh run-log <n>`.
+
 on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      tests:
+        description: "Arguments for cargo test; when set, only these tests run (no lint or format)"
+        required: false
+        default: ""
+      repeat:
+        description: "How often to run them, stopping at the first failure"
+        required: false
+        default: "1"
+
+# An explicit bash runs with pipefail, so `| tee` keeps a step's exit status.
+defaults:
+  run:
+    shell: bash
+
+env:
+  CI_LOG: /tmp/ci.log
 
 jobs:
   verify:
@@ -19,17 +39,37 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Format check
-        run: cargo fmt --all --check
+        if: ${{ !inputs.tests }}
+        run: cargo fmt --all --check 2>&1 | tee -a "$CI_LOG"
 
       - name: Git-gate ratchet
-        run: bash ci/git-gate-check.sh
+        if: ${{ !inputs.tests }}
+        run: bash ci/git-gate-check.sh 2>&1 | tee -a "$CI_LOG"
 
       - name: Single-source ratchet
-        run: bash ci/single-source-check.sh
+        if: ${{ !inputs.tests }}
+        run: bash ci/single-source-check.sh 2>&1 | tee -a "$CI_LOG"
 
       # Warnings are reported, not fatal.
       - name: Clippy
-        run: cargo clippy --all-targets
+        if: ${{ !inputs.tests }}
+        run: cargo clippy --all-targets 2>&1 | tee -a "$CI_LOG"
 
       - name: Test
-        run: cargo test
+        env:
+          TESTS: ${{ inputs.tests }}
+          REPEAT: ${{ inputs.repeat || '1' }}
+        run: |
+          read -ra args <<< "$TESTS"
+          for i in $(seq "$REPEAT"); do
+            echo "== cargo test ${args[*]} ($i of $REPEAT)"
+            cargo test "${args[@]}" || exit 1
+          done 2>&1 | tee -a "$CI_LOG"
+
+      # A log that cannot be stored does not fail the run.
+      - name: Store the log
+        if: always()
+        env:
+          TOKEN: ${{ github.token }}
+          STATUS: ${{ job.status }}
+        run: bash ci/publish-log.sh "$CI_LOG" || echo "log not stored"

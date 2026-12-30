@@ -14,7 +14,7 @@ impl App {
             found.push(p);
         }
         if let Some(d) = self.cat.results_path().and_then(Path::parent) {
-            found.push(d.join("sweep-report.txt"));
+            found.push(crate::spine::sweep_report(d));
         }
         found
             .into_iter()
@@ -33,7 +33,7 @@ impl App {
             return;
         }
         let Some(row) = self.current() else {
-            self.say("no commit selected; O lists every report", false);
+            self.say("no commit selected; 'O' lists every report", false);
             return;
         };
         let shas = self.report_shas(&row.sha);
@@ -56,14 +56,14 @@ impl App {
         }
         if text.is_empty() {
             self.say(
-                format!("no saved report mentions {short}; O lists every report"),
+                format!("no saved report mentions {short}; 'O' lists every report"),
                 false,
             );
             return;
         }
         let (view, _) = style_log(&text);
         self.doc = Some((
-            format!(" reports on {short}  (o closes, O every report) "),
+            format!(" reports on {short}  ('o' closes, 'O' every report) "),
             view,
         ));
         self.vscroll = 0;
@@ -79,9 +79,9 @@ impl App {
         shas
     }
 
-    /// `O`: every archived report, newest first, in a picker. Typing filters by the label and by
+    /// `O`: every archived report, newest first, in a picker. `/` filters by the label and by
     /// the text inside each report (a sha, a CVE id, a file name); Enter opens one in the right
-    /// pane, and leaving it (`h`, Esc, `o`) comes back to the picker with the same search.
+    /// pane, and closing it (Esc, `o`) comes back to the picker with the same search.
     pub(super) fn open_reports_picker(&mut self, query: String, cursor: usize) {
         let entries = crate::archive::list(&self.cat.repo);
         if entries.is_empty() {
@@ -100,6 +100,7 @@ impl App {
             checked: Vec::new(),
             cursor,
             query,
+            typing: false,
             title: None,
             haystack,
         };
@@ -114,23 +115,42 @@ impl App {
             return;
         };
         let (view, _) = style_log(&e.body());
-        let title = format!(
-            " report  (h to the list, h again back to the reports)  {} ",
-            e.label()
-        );
+        let title = format!(" report  ('Esc' back to the reports)  {} ", e.label());
         self.doc = Some((title, view));
         self.back_to_reports = Some((query, cursor));
+        self.back_to_related = None;
         self.vscroll = 0;
         self.hscroll = 0;
         self.focus = Focus::Diff;
     }
 
+    /// `h` in the right pane: scroll left. The press that finds or reaches the left edge stays in
+    /// the pane; the next one (`again`) goes on to the list, which lies to the left.
+    pub(super) fn pane_left(&mut self, again: bool) {
+        if self.hscroll == 0 && again {
+            self.focus = Focus::List;
+            return;
+        }
+        self.hscroll = self.hscroll.saturating_sub(H_STEP);
+        if self.hscroll == 0 {
+            self.at_left_edge = true;
+            self.say("left edge: 'h' again goes to the list", false);
+        }
+    }
+
+    /// Put the selected commit's own view back in the right pane, without returning to the picker
+    /// the report was opened from.
+    pub(super) fn drop_report(&mut self) {
+        self.doc = None;
+        self.back_to_reports = None;
+        self.back_to_related = None;
+        self.vscroll = 0;
+        self.hscroll = 0;
+    }
+
     /// Where the output of the last squish started from the browser is kept (for `o`).
     pub(super) fn squish_report_path(&self) -> Result<PathBuf> {
-        Ok(crate::git::common_dir(&self.cat.repo)?
-            .join("benos-kernel-tool")
-            .join("squish")
-            .join("browser-report.txt"))
+        crate::squish::preview_report(&self.cat.repo)
     }
 
     /// Close the report shown in the right pane; closing the secure report also lifts its list
@@ -145,8 +165,8 @@ impl App {
         }
         self.vscroll = 0;
         self.focus = Focus::List;
-        if self.secure_view.take().is_some() {
-            self.filter.only = None;
+        if let Some(v) = self.secure_view.take() {
+            self.filter = v.filter;
             let keep = self.current_index();
             self.refilter(keep);
             self.center();

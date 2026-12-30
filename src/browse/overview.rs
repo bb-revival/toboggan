@@ -3,6 +3,8 @@
 // `crate::overview::gather`, which `toboggan overview` prints as well; the score and the waves come
 // from the browser's integrate history (`integrate::load_all_records`) and the list's CVE census.
 //
+// The point releases above the tree have a row of their own (`releases.rs`).
+//
 // Top to bottom: the score line; the attic as cells in as many columns as the width allows, each
 // with the disk its run directory holds; one row per integrate wave; one row per live `toboggan/*`
 // branch; and, last, the newest squish result, which carries everything before it. `▲` is a pick,
@@ -12,6 +14,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
+use super::releases::Request;
 use super::*;
 
 /// Waves shown at most; older ones are counted on one line.
@@ -26,12 +29,16 @@ pub(super) struct OverviewView {
     /// Indices into `data.branches` in screen order (oldest first); `bottom` is drawn last.
     rows: Vec<usize>,
     bottom: Option<usize>,
-    /// What `j`/`k` move over, in screen order: attic cells, then branch rows, then the bottom.
+    /// What `j`/`k` move over, in screen order: attic cells, the secure stack, branch rows, then the
+    /// bottom.
     items: Vec<Item>,
     cursor: usize,
     /// Selected positions in `items`, all of one kind.
     selected: BTreeSet<usize>,
     confirm: Option<Confirm>,
+    /// What `confirm` asks, drawn above its `y` / `n` for as long as it is open. Not read from the
+    /// status line, which a background sweep writes to when it ends.
+    question: String,
     /// Upstream commits that fix a CVE, by sha, with the CVEs they fix (for colour and the score).
     cve_fix: HashMap<String, Vec<String>>,
     /// Each attic entry's size once measured, and the measurement still running.
@@ -43,12 +50,21 @@ pub(super) struct OverviewView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
     Attic(usize),
+    /// The secure worker's stack.
+    Secure,
+    /// The point releases above the tree.
+    Release,
     Branch(usize),
 }
 
 impl Item {
     fn is_attic(self) -> bool {
         matches!(self, Item::Attic(_))
+    }
+
+    /// Whether `Space` selects it: the rows of the secure stack and the releases stand alone.
+    fn selectable(self) -> bool {
+        !matches!(self, Item::Secure | Item::Release)
     }
 }
 
@@ -65,8 +81,16 @@ pub(super) enum MergeAction {
 #[derive(Clone)]
 enum Confirm {
     Merge(MergeAction),
-    Retire(String),
+    Retire(Vec<String>),
+    /// Take the last merge back.
+    Undo,
+    /// Build the fetched commits with the stack on top, then move the work branch onto them.
+    Pull(crate::pull::Fetched),
+    /// Merge a point release, or decide one again, then do as `Pull` does.
+    Release(Request),
     Reclaim(Vec<crate::overview::Attic>),
+    /// Asked when the overview opens on branches the checked-out branch already holds.
+    RetireMerged(Vec<String>),
 }
 
 /// The counts on the score line.
@@ -205,12 +229,9 @@ fn triangles(
 }
 
 /// A section rule: `── title ──────` across `width` columns.
-fn rule(title: &str, hint: &str, width: usize) -> Line<'static> {
+fn rule(title: &str, width: usize) -> Line<'static> {
     let dim = Style::new().fg(Color::DarkGray);
     let mut text = format!("── {title} ");
-    if !hint.is_empty() {
-        text.push_str(&format!("── {hint} "));
-    }
     let used = text.chars().count();
     text.push_str(&"─".repeat(width.saturating_sub(used)));
     Line::from(Span::styled(text, dim))
@@ -225,6 +246,56 @@ fn origin_name(origin: &str) -> String {
     }
 }
 
+/// The secure stack's row, laid out as a branch row.
+fn secure_line(
+    s: &crate::secure::Stack,
+    width: usize,
+    cve_fix: &HashMap<String, Vec<String>>,
+) -> Line<'static> {
+    let state = s.state();
+    let style = match (s.ready.is_empty(), s.older) {
+        (true, _) => Style::new().fg(Color::DarkGray),
+        (_, true) => Style::new().fg(Color::Yellow),
+        _ => Style::new().fg(Color::Green),
+    };
+    let name = crate::secure::BRANCH;
+    let count = plus(s.ready.len());
+    let used = 3 + name.len() + 2 + 2 + count.len() + 2 + state.chars().count();
+    let mut spans = vec![
+        Span::raw("   "),
+        Span::styled(name, Style::new().add_modifier(Modifier::BOLD)),
+        Span::raw("  "),
+    ];
+    spans.extend(triangles(
+        &s.marks(),
+        width.saturating_sub(used).max(8),
+        cve_fix,
+    ));
+    spans.push(Span::raw(format!("  {count}  ")));
+    spans.push(Span::styled(state, style));
+    Line::from(spans)
+}
+
+/// Key hints packed into rows of `width`, each key bold beside its label.
+fn key_rows(keys: &[(&'static str, String)], width: usize) -> Vec<Line<'static>> {
+    let key = Style::new()
+        .fg(Color::LightCyan)
+        .add_modifier(Modifier::BOLD);
+    let label = Style::new().fg(Color::White);
+    let mut rows: Vec<(usize, Vec<Span<'static>>)> = vec![(0, Vec::new())];
+    for (k, l) in keys {
+        let n = k.chars().count() + l.chars().count() + 4;
+        if rows.last().is_some_and(|r| r.0 > 0 && r.0 + n > width) {
+            rows.push((0, Vec::new()));
+        }
+        let row = rows.last_mut().expect("never empty");
+        row.0 += n;
+        row.1.push(Span::styled(format!(" {k}"), key));
+        row.1.push(Span::styled(format!(" {l}  "), label));
+    }
+    rows.into_iter().map(|(_, s)| Line::from(s)).collect()
+}
+
 /// `n` as `+n`.
 fn plus(n: usize) -> String {
     format!("+{n}")
@@ -234,6 +305,16 @@ impl App {
     /// `V`: gather the state and open the overview (again, after an action, on the same item).
     pub(super) fn open_overview(&mut self) {
         let cursor = self.overview.as_ref().map_or(0, |v| v.cursor);
+        let guarded = match self.cat.cve_index() {
+            Some(index) => crate::reopen::guard(&self.cat.repo, index).unwrap_or_default(),
+            None => Default::default(),
+        };
+        if !guarded.stopped.is_empty() {
+            let text = guarded.notes().join("\n") + "\n";
+            let title = guarded.title();
+            let _ = crate::archive::keep(&self.cat.repo, "integrate", &title, &text);
+            self.say(format!("{title}.  'O' has the list"), true);
+        }
         let data = match crate::overview::gather(&self.cat.repo, self.origin.as_deref()) {
             Ok(d) => d,
             Err(e) => {
@@ -270,7 +351,10 @@ impl App {
             .rev()
             .filter(|&i| Some(i) != bottom && data.branches[i].name != chain)
             .collect();
+        self.scan_releases();
         let mut items: Vec<Item> = (0..data.attic.len()).map(Item::Attic).collect();
+        items.extend(data.secure.iter().map(|_| Item::Secure));
+        items.extend(self.releases.shown().then_some(Item::Release));
         items.extend(rows.iter().map(|&i| Item::Branch(i)));
         items.extend(bottom.map(Item::Branch));
         let dirs: Vec<Option<PathBuf>> = data.attic.iter().map(|a| a.dir.clone()).collect();
@@ -300,10 +384,59 @@ impl App {
             cursor,
             selected: BTreeSet::new(),
             confirm: None,
+            question: String::new(),
             cve_fix,
             sizes: RefCell::new((vec![None; n_attic], Some(rx))),
             cols: Cell::new(1),
         });
+        self.offer_retire_merged();
+    }
+
+    /// Ask to move the branches the checked-out branch already holds to the attic, when the
+    /// overview opens on any. A set declined once is not asked about again in this session.
+    fn offer_retire_merged(&mut self) {
+        let Some(v) = self.overview.as_mut() else {
+            return;
+        };
+        let crate::overview::Next::Retire(held) = &v.data.next else {
+            return;
+        };
+        if self.held_declined == *held {
+            return;
+        }
+        let held = held.clone();
+        let into = v.data.head_branch.as_deref().unwrap_or("(detached HEAD)");
+        v.question = format!(
+            "{} branch(es) are already merged into {into} ({}): move them to the attic? Nothing is \
+             deleted, 'R' brings them back.",
+            held.len(),
+            held.join(", ")
+        );
+        v.confirm = Some(Confirm::RetireMerged(held));
+    }
+
+    /// Open the `y / n` question `question` over `confirm` (`y` carries it out).
+    fn ask(&mut self, confirm: Confirm, question: String) {
+        if let Some(v) = self.overview.as_mut() {
+            v.confirm = Some(confirm);
+            v.question = question
+                .trim_end_matches(" y / k / n")
+                .trim_end_matches(" y / n")
+                .to_string();
+        }
+        self.say(question, false);
+    }
+
+    /// `Enter` on a release in the list: ask, then merge it and build the merge.
+    pub(super) fn ask_release(&mut self, i: usize) {
+        if let Some((request, question)) = self.plan_release(i) {
+            self.ask(Confirm::Release(request), question);
+        }
+    }
+
+    /// Whether the overview is asking a `y / n` question.
+    pub(super) fn overview_asks(&self) -> bool {
+        self.overview.as_ref().is_some_and(|v| v.confirm.is_some())
     }
 
     /// Whether the overview is still measuring the attic (the screen redraws while it does).
@@ -318,7 +451,7 @@ impl App {
         let v = self.overview.as_ref()?;
         match v.items.get(v.cursor)? {
             Item::Branch(i) => Some(v.data.branches[*i].name.clone()),
-            Item::Attic(_) => None,
+            Item::Attic(_) | Item::Secure | Item::Release => None,
         }
     }
 
@@ -348,24 +481,53 @@ impl App {
             .into_iter()
             .filter_map(|it| match it {
                 Item::Branch(i) => Some(v.data.branches[i].name.clone()),
-                Item::Attic(_) => None,
+                Item::Attic(_) | Item::Secure | Item::Release => None,
             })
             .collect();
         names.sort();
         names
     }
 
+    /// The branches `D` moves to the attic: the chosen ones but the integrated chain, which is never
+    /// retired.
+    fn overview_retirable(&self) -> Vec<String> {
+        let mut names = self.overview_branches();
+        names.retain(|b| b != crate::gate::ns::CHAIN);
+        names
+    }
+
     /// Keys while the overview is open: j/k (h/l across the attic) move, Space selects (one kind
     /// at a time), I integrates the chosen branches, B squishes them (the squish picker when none
-    /// is selected), M merges the branch under the cursor into the checked-out branch, D retires
-    /// it, G reclaims the chosen attic entries, r reads the state again, Esc / V / q close. M, D
-    /// and G ask `y / n` first.
+    /// is selected), Enter lists the commits of the branch under the cursor to leave out or put back, M merges the branch under the cursor into the checked-out branch, D retires
+    /// the chosen branches, R restores and G reclaims the chosen attic entries, u undoes the last merge, p pulls fetched commits, r reads the state
+    /// again, Esc / V close. M, D, G, u and p ask `y / n` first.
     pub(super) fn overview_key(&mut self, key: KeyEvent) -> Outcome {
         let Some(v) = self.overview.as_mut() else {
             return Outcome::Continue;
         };
-        if let Some(c) = v.confirm.take() {
-            if key.code != KeyCode::Char('y') {
+        if matches!(v.confirm, Some(Confirm::RetireMerged(_))) && key.code != KeyCode::Char('y') {
+            // The offer was not asked for, so any other key declines it and still does its own
+            // work (n only declines).
+            if let Some(Confirm::RetireMerged(held)) = v.confirm.take() {
+                self.held_declined = held;
+            }
+            if key.code == KeyCode::Char('n') {
+                return Outcome::Continue;
+            }
+        }
+        let Some(v) = self.overview.as_mut() else {
+            return Outcome::Continue;
+        };
+        if let Some(mut c) = v.confirm.take() {
+            let keep = match &mut c {
+                Confirm::Release(Request::Merge { afresh, .. })
+                    if key.code == KeyCode::Char('k') =>
+                {
+                    std::mem::take(afresh)
+                }
+                _ => false,
+            };
+            if key.code != KeyCode::Char('y') && !keep {
                 self.say("nothing done", false);
                 return Outcome::Continue;
             }
@@ -374,11 +536,41 @@ impl App {
                     self.overview = None;
                     self.do_merge(action);
                     if self.job.is_some() {
+                        self.return_to_overview();
                         return Outcome::Continue;
                     }
                 }
-                Confirm::Retire(branch) => self.retire(&branch),
+                Confirm::Retire(branches) => self.retire(&branches),
+                Confirm::Undo => self.undo_merge(),
+                Confirm::Pull(f) => {
+                    self.overview = None;
+                    match self.start_pull(&f) {
+                        Ok(()) => self.return_to_overview(),
+                        Err(e) => self.say(format!("could not start the pull: {e:#}"), true),
+                    }
+                    return Outcome::Continue;
+                }
+                Confirm::Release(request) => {
+                    self.overview = None;
+                    self.release_request = Some(request);
+                    return Outcome::Continue;
+                }
                 Confirm::Reclaim(entries) => self.reclaim(&entries),
+                Confirm::RetireMerged(held) => {
+                    match crate::merge::retire(&self.cat.repo, &held) {
+                        Ok(done) => self.say(
+                            format!(
+                                "{} branch(es) moved to the attic (refs/toboggan/attic/, nothing \
+                                 deleted)",
+                                done.len()
+                            ),
+                            false,
+                        ),
+                        Err(e) => self.say(format!("could not retire them: {e:#}"), true),
+                    }
+                    // Whatever is left was refused; asking again would refuse again.
+                    self.held_declined = crate::merge::held(&self.cat.repo).unwrap_or_default();
+                }
             }
             self.open_overview();
             return Outcome::Continue;
@@ -387,8 +579,15 @@ impl App {
         let n_attic = v.data.attic.len();
         let cols = v.cols.get().max(1);
         let at = v.items.get(v.cursor).copied();
+        if at == Some(Item::Secure) && v.selected.is_empty() && self.secure_row_key(key.code) {
+            return Outcome::Continue;
+        }
+        let Some(v) = self.overview.as_mut() else {
+            return Outcome::Continue;
+        };
         match key.code {
-            KeyCode::Esc | KeyCode::Char('V') | KeyCode::Char('q') => self.overview = None,
+            KeyCode::Esc | KeyCode::Char('V') => self.overview = None,
+            KeyCode::Char('q') => self.say("'Esc' closes the overview", false),
             KeyCode::Char('j') | KeyCode::Down => {
                 v.cursor = match at {
                     Some(Item::Attic(i)) if i + cols < n_attic => i + cols,
@@ -407,13 +606,13 @@ impl App {
                     v.cursor = (i + 1).min(n_attic - 1);
                 }
             }
-            KeyCode::Char('h') | KeyCode::Left => match at {
-                Some(Item::Attic(i)) => v.cursor = i.saturating_sub(1),
-                // Off the attic, h goes back, as it does from the other popups.
-                _ => self.overview = None,
-            },
+            KeyCode::Char('h') | KeyCode::Left => {
+                if let Some(Item::Attic(i)) = at {
+                    v.cursor = i.saturating_sub(1);
+                }
+            }
             KeyCode::Char(' ') => {
-                let Some(it) = at else {
+                let Some(it) = at.filter(|it| it.selectable()) else {
                     return Outcome::Continue;
                 };
                 let other = v
@@ -428,7 +627,7 @@ impl App {
                     };
                     self.say(
                         format!(
-                            "{have} are selected: Space on them again to clear them before \
+                            "{have} are selected: 'Space' on them again to clear them before \
                              selecting {want}"
                         ),
                         true,
@@ -442,7 +641,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.open_overview();
-                self.say("state read again", false);
+                self.request_refresh();
             }
             KeyCode::Char('I') => self.overview_squish(true),
             KeyCode::Char('B') => {
@@ -453,50 +652,99 @@ impl App {
                 {
                     self.overview = None;
                     self.open_squish_picker();
+                    self.squish_from_overview = true;
                 } else {
                     self.overview_squish(false);
                 }
             }
             KeyCode::Char('M') => {
                 if let Some(action) = self.merge_plan() {
-                    if let Some(v) = self.overview.as_mut() {
-                        v.confirm = Some(Confirm::Merge(action));
-                    }
+                    let question = self.status.clone();
+                    self.ask(Confirm::Merge(action), question);
                 }
             }
             KeyCode::Char('D') => {
-                let Some(branch) = self.overview_branch() else {
+                let branches = self.overview_retirable();
+                if branches.is_empty() {
                     return Outcome::Continue;
-                };
-                if let Some(v) = self.overview.as_mut() {
-                    v.confirm = Some(Confirm::Retire(branch.clone()));
                 }
-                self.say(
-                    format!(
-                        "retire {branch} to the attic (refs/toboggan/attic/, nothing deleted)? y / n"
-                    ),
-                    false,
+                let what = match &branches[..] {
+                    [one] => one.clone(),
+                    more => format!("{} branches", more.len()),
+                };
+                let question = format!(
+                    "retire {what} to the attic (refs/toboggan/attic/, nothing deleted)? y / n"
                 );
+                self.ask(Confirm::Retire(branches), question);
             }
             KeyCode::Char('G') => self.ask_reclaim(),
+            KeyCode::Char('R') => {
+                self.restore_attic();
+                self.open_overview();
+            }
+            KeyCode::Char('u') => self.ask_undo(),
+            KeyCode::Enter if at == Some(Item::Release) => self.open_releases(),
+            KeyCode::Enter => {
+                if let Some(branch) = self.overview_branch() {
+                    self.open_branch_commits(&branch);
+                }
+            }
+            KeyCode::Char('p') => self.ask_pull(),
             _ => {}
         }
         Outcome::Continue
     }
 
+    /// Whether the cursor row is a squish result (or the chain) and nothing is selected: `I`
+    /// there takes every batch, as the result does.
+    fn overview_on_result(&self) -> bool {
+        self.overview
+            .as_ref()
+            .is_some_and(|v| v.selected.is_empty())
+            && self
+                .overview_branch()
+                .is_some_and(|b| !crate::gate::ns::is_batch(&b))
+    }
+
+    /// The job just started from the overview returns to it when its view is closed.
+    pub(super) fn return_to_overview(&mut self) {
+        if let Some(j) = self.job.as_mut() {
+            j.from_overview = true;
+        }
+    }
+
+    /// Whether a running job keeps `I`, `B` and `M` from starting: a foreground one always; the
+    /// background sweep only while the list works on the checked-out branch and `merging`, since
+    /// the merge then moves the base the sweep records against. Integrate builds in a work tree
+    /// of its own and the sweep in another, so the two do not meet.
+    pub(super) fn blocked_by_job(&self, merging: bool) -> bool {
+        self.job.as_ref().is_some_and(|j| j.status.is_none())
+            || merging
+                && self.sweep_running()
+                && crate::work::resolve_base(&self.cat.repo, "HEAD")
+                    .is_ok_and(|h| h == self.cat.base)
+    }
+
     /// `I` (`keep_going`) or `B` on the chosen branches: the same replay the list's `I` and the
-    /// squish picker start, onto the checked-out branch.
+    /// squish picker start, onto the checked-out branch. `I` on a result row takes every batch.
     fn overview_squish(&mut self, keep_going: bool) {
-        let names = self.overview_branches();
+        let every = keep_going && self.overview_on_result();
+        let names = if every {
+            Vec::new()
+        } else {
+            self.overview_branches()
+        };
         let key = if keep_going { "I" } else { "B" };
-        if names.is_empty() {
+        if names.is_empty() && !every {
             self.say(
-                format!("{key} acts on branches: move to a branch row or select some with Space"),
+                format!(
+                    "'{key}' acts on branches: move to a branch row or select some with 'Space'"
+                ),
                 true,
             );
             return;
         }
-        if self.job_running() {
+        if self.blocked_by_job(false) {
             self.say("a job is running: wait for it, or stop it, first", true);
             return;
         }
@@ -507,14 +755,18 @@ impl App {
             );
             return;
         }
+        if keep_going && self.ask_other_branch() {
+            return;
+        }
         self.overview = None;
         let mode = if keep_going {
             super::integrate::Combine::Integrate
         } else {
             super::integrate::Combine::Squish
         };
-        if let Err(e) = self.start_squish_with(&names, mode) {
-            self.say(format!("could not start: {e:#}"), true);
+        match self.start_squish_with(&names, mode) {
+            Ok(()) => self.return_to_overview(),
+            Err(e) => self.say(format!("could not start: {e:#}"), true),
         }
     }
 
@@ -528,12 +780,12 @@ impl App {
             .into_iter()
             .filter_map(|it| match it {
                 Item::Attic(i) => Some(i),
-                Item::Branch(_) => None,
+                Item::Branch(_) | Item::Secure | Item::Release => None,
             })
             .collect();
         if chosen.is_empty() {
             self.say(
-                "G reclaims attic entries: move to one or select some with Space",
+                "'G' reclaims attic entries: move to one or select some with 'Space'",
                 true,
             );
             return;
@@ -548,15 +800,12 @@ impl App {
         });
         let msg = format!(
             "reclaim {} attic entr{} ({size}): delete the attic ref and its run directory (report, \
-             build logs, old build trees); v has no log for those commits afterwards; no git gc? \
+             build logs, old build trees); v has no log for those commits afterwards ('R' restores instead); no git gc? \
              y / n",
             entries.len(),
             if entries.len() == 1 { "y" } else { "ies" },
         );
-        if let Some(v) = self.overview.as_mut() {
-            v.confirm = Some(Confirm::Reclaim(entries));
-        }
-        self.say(msg, false);
+        self.ask(Confirm::Reclaim(entries), msg);
     }
 
     /// Delete the attic refs of `entries` and their run directories. A run directory is kept
@@ -619,23 +868,199 @@ impl App {
         self.say(msg, !kept.is_empty());
     }
 
-    /// Move `branch` to the attic through the gate (refused for a checked-out branch).
-    fn retire(&mut self, branch: &str) {
-        let stamp = crate::export::stamped_dir(Path::new(""))
-            .to_string_lossy()
-            .into_owned();
-        match crate::gate::retire_branch(&self.cat.repo, branch, &stamp) {
-            Ok(crate::gate::Outcome::Refused { reason, .. }) => {
-                self.say(format!("{branch} kept: {reason}"), true)
+    /// Move `branches` to the attic through the gate, each by itself (a checked-out one is refused).
+    /// Discarding the result the list works on puts the list back on the work branch
+    /// (`merge::discard`).
+    fn retire(&mut self, branches: &[String]) {
+        let (mut moved, mut kept, mut back) = (Vec::new(), Vec::new(), false);
+        for branch in branches {
+            let tip = crate::git::resolve(&self.cat.repo, &crate::gate::ns::full(branch)).ok();
+            match crate::merge::discard(&self.cat.repo, branch) {
+                Ok(crate::gate::Outcome::Refused { reason, .. }) => {
+                    kept.push(format!("{branch} kept: {reason}"))
+                }
+                Ok(_) => {
+                    back |=
+                        crate::gate::ns::is_result(branch) && tip.as_ref() == Some(&self.cat.base);
+                    moved.push(branch.as_str());
+                }
+                Err(e) => kept.push(format!("could not retire {branch}: {e:#}")),
             }
-            Ok(_) => self.say(
+        }
+        let note = if back {
+            self.back_to_work()
+        } else {
+            String::new()
+        };
+        let mut said = match &moved[..] {
+            [] => Vec::new(),
+            [one] => vec![format!(
+                "{one} moved to the attic; 'R' on it there brings it back{note}"
+            )],
+            more => vec![format!(
+                "{} branches moved to the attic; 'R' there brings them back{note}",
+                more.len()
+            )],
+        };
+        let failed = !kept.is_empty();
+        said.extend(kept);
+        self.say(said.join("; "), failed);
+    }
+
+    /// Put the list on the work branch's commit; returns what to add to the message.
+    fn back_to_work(&mut self) -> String {
+        let was = self.current().map(|r| r.sha.clone());
+        let old = self.cat.base.clone();
+        let moved = crate::work::head(&self.cat.repo).and_then(|h| self.move_base(&h).map(|_| h));
+        match moved {
+            Ok(head) => {
+                self.after_base_moved(was);
+                self.base_moved_from(old);
+                self.seen_head = Some(head.clone());
                 format!(
-                    "{branch} retired, kept as {}",
-                    crate::gate::ns::attic(branch, &stamp)
+                    "; the list is back on {} at {}",
+                    crate::work::label(&self.cat.repo),
+                    crate::git::short(&head)
+                )
+            }
+            Err(e) => format!("; the list could not go back to the work branch: {e:#}"),
+        }
+    }
+
+    /// `R`: bring the chosen attic entries back as live branches.
+    fn restore_attic(&mut self) {
+        let chosen = self.overview_chosen(true);
+        let entries: Vec<crate::overview::Attic> = self
+            .overview
+            .as_ref()
+            .map(|v| {
+                chosen
+                    .iter()
+                    .filter_map(|it| match it {
+                        Item::Attic(i) => Some(v.data.attic[*i].clone()),
+                        Item::Branch(_) | Item::Secure | Item::Release => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if entries.is_empty() {
+            self.say(
+                "'R' restores attic entries: move to one or select some with 'Space'",
+                true,
+            );
+            return;
+        }
+        match crate::merge::restore(&self.cat.repo, &entries) {
+            Ok(done) if done.len() == entries.len() => {
+                self.say(format!("restored {}", done.join(", ")), false)
+            }
+            Ok(done) => self.say(
+                format!(
+                    "restored {} of {}: the others have a live branch of the same name",
+                    done.len(),
+                    entries.len()
                 ),
-                false,
+                true,
             ),
-            Err(e) => self.say(format!("could not retire {branch}: {e:#}"), true),
+            Err(e) => self.say(format!("could not restore: {e:#}"), true),
+        }
+    }
+
+    /// `u`: ask before taking the last merge back.
+    fn ask_undo(&mut self) {
+        let Some(v) = self.overview.as_mut() else {
+            return;
+        };
+        match v.data.undo.clone() {
+            Some(u) => {
+                let msg = format!(
+                    "undo the merge of {} into {} ({} commit(s), merge {})? The branch goes back \
+                     to the commit before it, uncommitted edits stay, and the merged batches are \
+                     live again. y / n",
+                    u.branch,
+                    u.into,
+                    u.commits,
+                    crate::git::short(&u.merge)
+                );
+                self.ask(Confirm::Undo, msg);
+            }
+            None => self.say(
+                "no merge to undo: only a merge of the tool's that is the branch's newest commit \
+                 and not pushed can be taken back. To take out earlier commits, mark them with \
+                 'r' in the list, then 'I' and 'M'",
+                true,
+            ),
+        }
+    }
+
+    /// `p`: ask before building the fetched commits under the stack and moving onto them.
+    fn ask_pull(&mut self) {
+        let Some(v) = self.overview.as_ref() else {
+            return;
+        };
+        let Some(f) = v.data.fetched.clone().filter(crate::pull::Fetched::due) else {
+            let why = match &v.data.fetched {
+                Some(f) => f.line(),
+                None => "the work branch follows no fetched branch (git branch \
+                         --set-upstream-to=origin/<branch>)"
+                    .to_string(),
+            };
+            self.say(
+                format!("nothing to pull: {why}. 'git fetch' outside the tool, then 'r'"),
+                true,
+            );
+            return;
+        };
+        if self.blocked_by_job(true) {
+            self.say(
+                "a job is running: wait for it, or stop it ('x' in 'S' stops a sweep), first",
+                true,
+            );
+            return;
+        }
+        if self.build_cmd.is_none() {
+            self.say(
+                "a pull is checked by building it: set BKT_BUILD_CMD or pass --build-cmd",
+                true,
+            );
+            return;
+        }
+        let what = if f.new > 0 {
+            f.line()
+        } else {
+            format!("{} moved since the result was built", f.into)
+        };
+        let question = format!(
+            "{what}. Build that, then everything integrated and staged on top, and move {} and the \
+             base onto it if it builds? y / n",
+            f.into
+        );
+        self.ask(Confirm::Pull(f), question);
+    }
+
+    /// Take the last merge back (`merge::undo`); a list that stood on the merge follows.
+    fn undo_merge(&mut self) {
+        self.finalize.replace((None, String::new(), false));
+        match crate::merge::undo(&self.cat.repo) {
+            Ok(u) => {
+                self.follow_head();
+                self.load_chain();
+                self.say(
+                    format!(
+                        "undid the merge of {}: {} is back at {}, {} branch(es) live again{}. 'D' \
+                         on a bad branch leaves it out",
+                        u.was.branch,
+                        u.was.into,
+                        crate::git::short(&u.head),
+                        u.restored.len(),
+                        crate::merge::carried_note(&u.carried)
+                            .map(|n| format!("; {n}"))
+                            .unwrap_or_default()
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.say(format!("{e:#}"), true),
         }
     }
 
@@ -698,7 +1123,8 @@ impl App {
     }
 
     /// One branch line: cursor and selection marks, `▶` where the list works, name, triangles,
-    /// count and whether it was built on HEAD.
+    /// count and where it stands (`overview::Branch::state`): green once a build has passed its
+    /// commits, yellow when something is left to do.
     fn branch_line(
         &self,
         v: &OverviewView,
@@ -708,17 +1134,30 @@ impl App {
         item: usize,
     ) -> Line<'static> {
         let b = &v.data.branches[bi];
-        let dim = Style::new().fg(Color::DarkGray);
         let here = b.tip == self.cat.base;
         let sel = if v.selected.contains(&item) {
             "●"
         } else {
             " "
         };
-        let built = match b.on_head {
-            Some(true) => ("built on HEAD", Style::new().fg(Color::Green)),
-            Some(false) => ("HEAD moved since", Style::new().fg(Color::Yellow)),
-            None => ("no build on record", dim),
+        use crate::overview::Standing;
+        let green = Style::new().fg(Color::Green);
+        let yellow = Style::new().fg(Color::Yellow);
+        let built = match (&b.standing, b.on_head) {
+            (Standing::Merged, _) => Style::new().fg(Color::DarkGray),
+            (
+                Standing::Within {
+                    built: true,
+                    missing: 0,
+                    dropped: 0,
+                    ..
+                },
+                _,
+            ) => green,
+            (Standing::Within { .. }, _) => yellow,
+            (Standing::Waiting, Some(true)) => green,
+            (Standing::Waiting, Some(false)) => yellow,
+            (Standing::Waiting, None) => Style::new(),
         };
         let count = plus(b.unmerged);
         let tris = triangles(&b.marks, tri_w, &v.cve_fix);
@@ -740,8 +1179,133 @@ impl App {
         spans.push(Span::raw(" ".repeat(tri_w.saturating_sub(tri_len) + 2)));
         spans.push(Span::raw(format!("{count:<6}")));
         spans.push(Span::raw("  "));
-        spans.push(Span::styled(built.0, built.1));
+        spans.push(Span::styled(b.state(), built));
         Line::from(spans)
+    }
+
+    /// The `NEXT` line: what is being re-checked, staged picks that no longer build, else the step
+    /// the branches call for (`overview::Next`).
+    fn overview_next(&self, v: &OverviewView) -> String {
+        if let Some(l) = self.refresh_line() {
+            return l;
+        }
+        use crate::overview::Next;
+        if matches!(v.data.next, Next::Mark | Next::Secure(_)) && !self.marks.is_empty() {
+            return format!(
+                "{} commit(s) are marked in the list: 'Esc', then 'I' stages and integrates them",
+                self.marks.len()
+            );
+        }
+        v.data.next_line()
+    }
+
+    /// The keys that act on what the cursor is on or what is selected, each with what it does
+    /// there; keys with nothing to act on are left out.
+    fn overview_keys(&self) -> Vec<(&'static str, String)> {
+        let Some(v) = self.overview.as_ref() else {
+            return Vec::new();
+        };
+        if let Some(c) = &v.confirm {
+            if let Confirm::Release(Request::Merge { afresh: true, .. }) = c {
+                return vec![
+                    ("y", "merge anew, ask again".into()),
+                    ("k", "use the earlier merge".into()),
+                    ("n", "stay here".into()),
+                ];
+            }
+            let (yes, no) = match c {
+                Confirm::Merge(MergeAction::Result(_)) => ("merge", "do not merge"),
+                Confirm::Merge(MergeAction::IntegrateFirst) => {
+                    ("integrate, then merge", "do not merge")
+                }
+                Confirm::Retire(b) if b.len() == 1 => ("move it to the attic", "leave it"),
+                Confirm::Retire(_) => ("move them to the attic", "leave them"),
+                Confirm::RetireMerged(_) => ("move them to the attic", "leave them"),
+                Confirm::Undo => ("undo the merge", "keep the merge"),
+                Confirm::Reclaim(_) => ("delete and free the disk", "keep them"),
+                Confirm::Pull(_) => ("build, then move the base", "do not pull"),
+                Confirm::Release(Request::Again(_)) => ("check, decide, then build", "leave it"),
+                Confirm::Release(_) => ("merge, build, then move the base", "stay here"),
+            };
+            return vec![("y", yes.into()), ("n", no.into())];
+        }
+        let n = v.selected.len();
+        let at = v.items.get(v.cursor).copied();
+        let of_kind = match v.selected.first() {
+            Some(&i) => v.items.get(i).copied(),
+            None => at,
+        };
+        let mut k: Vec<(&'static str, String)> = Vec::new();
+        k.push((
+            if at.is_some_and(Item::is_attic) {
+                "h/j/k/l"
+            } else {
+                "j/k"
+            },
+            "move".into(),
+        ));
+        if let Some(it) = at.filter(|it| it.selectable()) {
+            // A selection holds one kind; Space on the other kind only says so.
+            if of_kind.is_some_and(|o| o.is_attic() == it.is_attic()) {
+                let on = v.selected.contains(&v.cursor);
+                k.push(("Space", if on { "unselect" } else { "select" }.into()));
+            }
+        }
+        let what = |one: &str| match n {
+            0 => one.to_string(),
+            n => format!("{n} selected"),
+        };
+        match of_kind {
+            Some(Item::Attic(_)) => {
+                k.push(("R", format!("restore {}", what("this branch"))));
+                k.push(("G", format!("reclaim disk of {}", what("this entry"))));
+            }
+            Some(Item::Branch(_)) => {
+                if self.overview_on_result() {
+                    k.push(("I", "integrate + build every batch".into()));
+                    k.push(("B", "squish batches (no build)".into()));
+                } else {
+                    k.push(("I", format!("integrate + build {}", what("this batch"))));
+                    k.push(("B", format!("squish {} (no build)", what("batches"))));
+                }
+            }
+            Some(Item::Secure) => {
+                if v.data.secure.as_ref().is_some_and(|s| !s.ready.is_empty()) {
+                    k.push(("I", "stage, integrate + build".into()));
+                    k.push(("B", "stage, squish (no build)".into()));
+                }
+                k.push(("Enter", "its commits: leave out / put back".into()));
+                k.push(("w", "the secure report".into()));
+            }
+            Some(Item::Release) => k.push(("Enter", "the releases, to move onto one".into())),
+            None => {}
+        }
+        if v.data.mergeable {
+            let what = match &v.data.next {
+                crate::overview::Next::Merge(_) => "merge the built result",
+                _ => "integrate strictly, then merge",
+            };
+            k.push(("M", what.into()));
+        }
+        if let Some(f) = v.data.fetched.as_ref().filter(|f| f.due()) {
+            let what = match f.new {
+                0 => "put the stack on the moved branch".to_string(),
+                n => format!("pull {n} fetched, build, move the base"),
+            };
+            k.push(("p", what));
+        }
+        if v.data.undo.is_some() {
+            k.push(("u", "undo the last merge".into()));
+        }
+        if self.overview_branch().is_some() {
+            k.push(("Enter", "its commits: leave out / put back".into()));
+        }
+        if !self.overview_retirable().is_empty() {
+            k.push(("D", format!("retire {} to the attic", what("this branch"))));
+        }
+        k.push(("r", "refresh, re-check staged picks".into()));
+        k.push(("Esc", "close".into()));
+        k
     }
 
     pub(super) fn render_overview(&self, frame: &mut Frame, area: Rect) {
@@ -764,7 +1328,7 @@ impl App {
         let mut cursor_line = 0usize;
 
         // Attic: cells of equal width, as many columns as fit.
-        lines.push(rule("attic", "Space selects · G reclaims", inner_w));
+        lines.push(rule("attic", inner_w));
         let attic = &v.data.attic;
         if attic.is_empty() {
             lines.push(Line::from(Span::styled("  (empty)", dim)));
@@ -809,7 +1373,7 @@ impl App {
 
         // Waves: the integrate history, one row per pass, built commits only.
         if !v.waves.is_empty() {
-            lines.push(rule("waves", "each I, oldest first", inner_w));
+            lines.push(rule("waves (one per integrate, oldest first)", inner_w));
             let skip = v.waves.len().saturating_sub(WAVES_SHOWN);
             if skip > 0 {
                 lines.push(Line::from(Span::styled(
@@ -831,12 +1395,31 @@ impl App {
             }
         }
 
+        // The secure worker's stack: what it has ready for the user's branches.
+        let n_attic = attic.len();
+        if let Some(s) = &v.data.secure {
+            lines.push(rule("secure (CVE commits the worker built)", inner_w));
+            let mut line = secure_line(s, inner_w, &v.cve_fix);
+            if v.cursor == n_attic {
+                line = line.patch_style(cur);
+                cursor_line = lines.len();
+            }
+            lines.push(line);
+        }
+        let mut first_row = n_attic + usize::from(v.data.secure.is_some());
+        if v.items.contains(&Item::Release) {
+            lines.push(rule("point release", inner_w));
+            let mut line = Line::from(format!("  {}", self.releases.line()));
+            if v.cursor == first_row {
+                line = line.patch_style(cur);
+                cursor_line = lines.len();
+            }
+            lines.push(line);
+            first_row += 1;
+        }
+
         // Branches, then the bottom line.
-        lines.push(rule(
-            "branches",
-            "Space selects · I integrates · B squishes · M merges · D retires",
-            inner_w,
-        ));
+        lines.push(rule("branches", inner_w));
         let name_w = v
             .data
             .branches
@@ -844,10 +1427,16 @@ impl App {
             .map(|b| b.name.len())
             .max()
             .unwrap_or(0);
-        let n_attic = attic.len();
+        let state_w = v
+            .data
+            .branches
+            .iter()
+            .map(|b| b.state().chars().count())
+            .max()
+            .unwrap_or(0);
         // The triangle column is as wide as the longest row needs, up to what the line leaves.
         let room = inner_w
-            .saturating_sub(2 + 1 + name_w + 2 + 2 + 6 + 2 + 18)
+            .saturating_sub(2 + 1 + name_w + 2 + 2 + 6 + 2 + state_w)
             .max(8);
         let tri_w = v
             .rows
@@ -864,7 +1453,7 @@ impl App {
             )));
         }
         for (k, &bi) in v.rows.iter().enumerate() {
-            let item = n_attic + k;
+            let item = first_row + k;
             let mut line = self.branch_line(v, bi, name_w, tri_w, item);
             if v.cursor == item {
                 line = line.patch_style(cur);
@@ -873,7 +1462,7 @@ impl App {
             lines.push(line);
         }
         if let Some(bi) = v.bottom {
-            let item = n_attic + v.rows.len();
+            let item = first_row + v.rows.len();
             let into = format!(
                 " into {} {}{} ",
                 v.data.head_branch.as_deref().unwrap_or("(detached HEAD)"),
@@ -903,14 +1492,24 @@ impl App {
 
         // Newest reports, for reference.
         if !v.data.reports.is_empty() {
-            lines.push(rule("reports", "O opens them from the list", inner_w));
+            lines.push(rule("reports", inner_w));
             for r in &v.data.reports {
                 lines.push(Line::from(Span::styled(format!("  {r}"), dim)));
             }
         }
 
+        let next = self.overview_next(v);
+        let next_lines = crate::text::wrap_words(&next, inner_w.saturating_sub(7));
+        let keys = key_rows(&self.overview_keys(), inner_w);
+        // A question stands right above the keys that answer it.
+        let asked = if v.confirm.is_some() {
+            crate::text::wrap_words(&v.question, inner_w.saturating_sub(2))
+        } else {
+            Vec::new()
+        };
+        let fixed = (1 + next_lines.len() + 1 + asked.len() + keys.len()) as u16;
         let body_h = lines.len() as u16;
-        let h = (body_h + 3).min(area.height);
+        let h = (body_h + fixed + 2).min(area.height);
         let popup = Rect {
             x: area.x + (area.width - w) / 2,
             y: area.y + (area.height - h) / 2,
@@ -920,18 +1519,57 @@ impl App {
         frame.render_widget(ratatui::widgets::Clear, popup);
         let sel = v.selected.len();
         let title = if sel > 0 {
-            format!(" Overview  ({sel} selected) ")
+            format!(" Overview  {}  ({sel} selected) ", self.on_branch.title())
         } else {
-            " Overview ".to_string()
+            format!(" Overview  {} ", self.on_branch.title())
         };
-        let block = Block::bordered()
-            .title(title)
-            .title_bottom(" j/k h/l move · Space select · I B M D G act · r refresh · Esc close ");
+        let block = Block::bordered().title(title);
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
-        let [top, body] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+        let [top, hint, body, sep, ask, bar] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(next_lines.len() as u16),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(asked.len() as u16),
+            Constraint::Length(keys.len() as u16),
+        ])
+        .areas(inner);
         frame.render_widget(Paragraph::new(self.score_line(v)), top);
+        let lead = Style::new()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        let hint_lines: Vec<Line> = next_lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let head = if i == 0 {
+                    Span::styled(" NEXT ", lead)
+                } else {
+                    Span::raw("      ")
+                };
+                Line::from(vec![
+                    head,
+                    Span::raw(" "),
+                    Span::styled(l, Style::new().fg(Color::White)),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(hint_lines), hint);
+        let foot = if v.confirm.is_some() {
+            "question"
+        } else {
+            "keys here"
+        };
+        frame.render_widget(Paragraph::new(rule(foot, inner_w)), sep);
+        let yellow = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+        let asked: Vec<Line> = asked
+            .into_iter()
+            .map(|l| Line::from(Span::styled(format!(" {l}"), yellow)))
+            .collect();
+        frame.render_widget(Paragraph::new(asked), ask);
+        frame.render_widget(Paragraph::new(keys), bar);
         let visible = body.height as usize;
         let scroll = (cursor_line + 1).saturating_sub(visible);
         frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), body);
@@ -959,19 +1597,32 @@ impl App {
             }
             Ok(None) => {}
         }
-        if self.job_running() {
-            self.say("a job is running: wait for it, or stop it, first", true);
+        if self.blocked_by_job(true) {
+            self.say(
+                "a job is running: wait for it, or stop it ('x' in 'S' stops a sweep), first",
+                true,
+            );
             return None;
         }
         let into = crate::merge::current_branch(&repo).unwrap_or_default();
-        let head = crate::git::head(&repo).unwrap_or_default();
-        let newest = crate::merge::newest_result(&repo).ok().flatten();
-        let ready = newest.as_ref().and_then(|(b, tip)| {
-            let open = crate::merge::unintegrated(&repo, tip).ok()?;
-            let on_head = crate::git::is_ancestor(&repo, &head, tip).ok()?;
-            (open == 0 && on_head && *tip != head).then(|| b.clone())
-        });
-        if let Some(branch) = ready {
+        let way = match crate::merge::way(&repo) {
+            Ok(Some(w)) => w,
+            Ok(None) => {
+                self.say(
+                    format!(
+                        "nothing to merge: no live batch or result has a commit {into} lacks ('R' \
+                         in 'V' brings one back from the attic)"
+                    ),
+                    true,
+                );
+                return None;
+            }
+            Err(e) => {
+                self.say(format!("cannot merge: {e:#}"), true);
+                return None;
+            }
+        };
+        if let crate::merge::Way::Result(branch) = way {
             self.say(
                 format!(
                     "merge {branch} (built, holds every batch) into {into} as a merge commit? \
@@ -980,18 +1631,6 @@ impl App {
                 false,
             );
             return Some(MergeAction::Result(branch));
-        }
-        let batches = crate::git::branches_under(&repo, crate::gate::ns::BRANCH_PREFIX)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|b| crate::gate::ns::is_batch(b))
-            .count();
-        let carried = newest
-            .as_ref()
-            .is_some_and(|(_, tip)| !crate::git::is_ancestor(&repo, tip, &head).unwrap_or(true));
-        if batches == 0 && !carried {
-            self.say(format!("nothing to merge: {into} holds every batch"), true);
-            return None;
         }
         if self.build_cmd.is_none() {
             self.say(
@@ -1028,16 +1667,21 @@ impl App {
     /// Merge `branch`, a built result, into the checked-out branch (docs/verbs.md M1, M3-M5);
     /// returns whether it merged. What the checked-out branch now holds is retired to the attic.
     pub(super) fn merge_branch(&mut self, branch: &str) -> bool {
-        // The list follows the merge only when it was on the checked-out branch (`follow_head`).
-        // A list kept working on an integrated branch stays there: the merge holds the same tree,
-        // and the verdicts swept against it are kept.
-        let follows = crate::git::head(&self.cat.repo).is_ok_and(|h| h == self.cat.base);
+        // The base after a merge is the newest commit merged, never the merge commit
+        // (`work::base_of`). A list kept working on the integrated branch is there already; one on
+        // the checked-out branch moves there (`follow_head`).
+        let follows =
+            crate::work::resolve_base(&self.cat.repo, "HEAD").is_ok_and(|h| h == self.cat.base);
         // The lit `V` is read again after the merge.
         self.finalize.replace((None, String::new(), false));
         match crate::merge::merge(&self.cat.repo, branch, false) {
             Ok(m) => {
-                let next = if follows {
-                    "the list follows it".to_string()
+                let newest = crate::work::base_of(&self.cat.repo, &m.head).unwrap_or_default();
+                let next = if follows || newest == self.cat.base {
+                    format!(
+                        "the base is {}, the newest commit merged",
+                        crate::git::short(&newest)
+                    )
                 } else {
                     format!(
                         "the list stays on {}, where it was working",
@@ -1056,11 +1700,13 @@ impl App {
                 self.say(
                     format!(
                         "merged {branch} into {} ({} commit(s), merge {}){}{retired}; nothing \
-                         pushed, undo with git reset --hard ORIG_HEAD.  {next}",
+                         pushed, 'u' in 'V' undoes it.  {next}",
                         m.into,
                         m.commits,
                         crate::git::short(&m.head),
-                        m.edits_note().map(|n| format!("; {n}")).unwrap_or_default()
+                        m.carried_note()
+                            .map(|n| format!("; {n}"))
+                            .unwrap_or_default()
                     ),
                     false,
                 );

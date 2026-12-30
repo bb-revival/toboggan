@@ -46,9 +46,9 @@ pub struct RunConfig {
     /// it would throw away when the base moves.
     pub stop_after_applies: Option<usize>,
     pub compiled_set: Option<HashSet<String>>,
-    /// Destination for a compiled set generated from this run's build output (`<run-dir>/out`). Set when
-    /// `--compiled-set` names a missing or empty file; the set is derived after the baseline build has
-    /// populated the output directory, written here, and then used as `compiled_set`.
+    /// The file the compiled set is kept in. Without a `compiled_set` it is generated from this run's
+    /// build output (`<run-dir>/out`) once the baseline build has populated it, written here and used.
+    /// With one, the paths the build compiled and the set lacks are added to both.
     pub compiled_set_generate: Option<PathBuf>,
     /// A failed generation is a warning (the run goes on unfiltered) instead of an error.
     pub compiled_set_optional: bool,
@@ -151,6 +151,8 @@ pub fn run(cfg: &mut RunConfig) -> Result<PathBuf> {
                 Err(e) => return Err(e),
             }
         }
+    } else if let Some(dest) = cfg.compiled_set_generate.clone() {
+        complete_compiled_set(cfg, &dest);
     }
     let cfg: &RunConfig = cfg;
 
@@ -224,7 +226,8 @@ pub fn run(cfg: &mut RunConfig) -> Result<PathBuf> {
                     applies += 1;
                 }
                 verdict(&cand.sha, rec.status.label());
-                results::append(&results_path, &rec)?
+                results::append(&results_path, &rec)?;
+                crate::restart::reached(&cand.sha);
             }
             None => {
                 eprintln!("[interrupted] current candidate left unclassified for resume");
@@ -250,21 +253,8 @@ fn verdict(sha: &str, status: &str) {
 /// generation fails with a pointer to the explicit `compiled-set` subcommand.
 fn generate_compiled_set(cfg: &RunConfig, dest: &Path) -> Result<HashSet<String>> {
     let out = shared_dir(&cfg.run_dir).join("out");
-    // The baseline compiled the run's own work tree, which still exists at this point, so it is the source
-    // root the `.cmd` paths are made relative to. This holds wherever --run-dir places the run.
-    let paths = compiled::generate(&shared_dir(&cfg.run_dir).join("worktree"), &out).with_context(
-        || {
-            format!(
-            "generating compiled-set {} from {} (the baseline build output); if the build writes \
-             elsewhere, run `toboggan compiled-set --out-dir <OUT_DIR> -o {}` first",
-            dest.display(),
-            out.display(),
-            dest.display()
-        )
-        },
-    )?;
-    std::fs::write(dest, format!("{}\n", paths.join("\n")))
-        .with_context(|| format!("writing {}", dest.display()))?;
+    let paths = built_paths(cfg, dest)?;
+    write_compiled_set(dest, &paths)?;
     eprintln!(
         "[compiled-set] {} paths from {} -> {}",
         paths.len(),
@@ -272,6 +262,62 @@ fn generate_compiled_set(cfg: &RunConfig, dest: &Path) -> Result<HashSet<String>
         dest.display()
     );
     Ok(paths.into_iter().collect())
+}
+
+/// Add to the compiled set, in memory and in its file, what this run's build output shows was
+/// compiled and the set lacks: a set made from an older or partial build otherwise reports commits to
+/// those files as irrelevant. Paths are only added, since a path too many costs a build and one too
+/// few hides a fix; a configuration change makes the set anew. A build that writes no output where
+/// the run looks for it leaves the set as it is.
+fn complete_compiled_set(cfg: &mut RunConfig, dest: &Path) {
+    let Ok(paths) = built_paths(cfg, dest) else {
+        return;
+    };
+    let Some(set) = cfg.compiled_set.as_mut() else {
+        return;
+    };
+    let lacked: Vec<String> = paths.into_iter().filter(|p| !set.contains(p)).collect();
+    if lacked.is_empty() {
+        return;
+    }
+    let some = lacked.iter().find(|p| p.ends_with(".c"));
+    eprintln!(
+        "[compiled-set] {} lacked {} path(s) this build compiled (such as {}); added",
+        dest.display(),
+        lacked.len(),
+        some.unwrap_or(&lacked[0])
+    );
+    set.extend(lacked);
+    let mut all: Vec<String> = set.iter().cloned().collect();
+    all.sort_unstable();
+    if let Err(e) = write_compiled_set(dest, &all) {
+        eprintln!("[compiled-set] {e:#}");
+    }
+}
+
+/// Write the set whole: the browser and the worker may read the file meanwhile.
+fn write_compiled_set(dest: &Path, paths: &[String]) -> Result<()> {
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    std::fs::write(&part, format!("{}\n", paths.join("\n")))
+        .and_then(|()| std::fs::rename(&part, dest))
+        .with_context(|| format!("writing {}", dest.display()))
+}
+
+/// The paths compiled in this run's build output. `dest` is named in the error's advice.
+fn built_paths(cfg: &RunConfig, dest: &Path) -> Result<Vec<String>> {
+    let out = shared_dir(&cfg.run_dir).join("out");
+    // The baseline compiled the run's own work tree, which still exists at this point, so it is the source
+    // root the `.cmd` paths are made relative to. This holds wherever --run-dir places the run.
+    compiled::generate(&shared_dir(&cfg.run_dir).join("worktree"), &out).with_context(|| {
+        format!(
+            "generating compiled-set {} from {} (the baseline build output); if the build writes \
+             elsewhere, run `toboggan compiled-set --out-dir <OUT_DIR> -o {}` first",
+            dest.display(),
+            out.display(),
+            dest.display()
+        )
+    })
 }
 
 /// What a resumed run does with a candidate that already has a record.
@@ -517,13 +563,27 @@ fn classify_one(
             match outcome {
                 BuildOutcome::Ok => {
                     rec.status = Status::Builds;
+                    // A store that cannot be written costs only a bisection on a later run.
+                    let _ = crate::memo::forget(wt, [(cand.sha.as_str(), git::Direction::Pick)]);
                     eprintln!("    -> builds ({dur}s)");
                 }
                 BuildOutcome::Failed { code } => {
                     rec.status = Status::BuildBreaks;
                     rec.build_code = Some(code);
                     rec.error_excerpt = build::error_excerpt(&log, cfg.max_excerpt_lines);
-                    eprintln!("    -> build-breaks (exit {code}, {dur}s)");
+                    // Defined twice: the tree may have the whole change already, in a shape git
+                    // does not recognise (`verdict::carried_already`).
+                    git::reset_to(wt, base).ok();
+                    rec.verdict =
+                        crate::verdict::carried_already(wt, &cand.sha, &rec.error_excerpt);
+                    if rec.verdict.is_some() {
+                        rec.status = Status::AlreadyApplied;
+                        eprintln!(
+                            "    -> already-applied: the tree has it in another shape ({dur}s)"
+                        );
+                    } else {
+                        eprintln!("    -> build-breaks (exit {code}, {dur}s)");
+                    }
                 }
                 BuildOutcome::TimedOut => {
                     rec.status = Status::BuildTimeout;
@@ -583,6 +643,11 @@ pub fn shared_dir(run_dir: &Path) -> PathBuf {
         Some(p) if p.file_name().is_some_and(|n| n == "runs") => p.join("shared"),
         _ => run_dir.to_path_buf(),
     }
+}
+
+/// The newest report of a sweep of `run_dir` run as a job (`job.rs`).
+pub fn sweep_report(run_dir: &Path) -> PathBuf {
+    run_dir.join("sweep-report.txt")
 }
 
 /// The file recording that the baseline of `base` built in `run_dir`.

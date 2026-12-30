@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::annotate::{self, CveIndex};
 use crate::git::{self, Direction, StackStep};
+use crate::reopen;
 use crate::worktree::Worktree;
 
 /// One commit to carry, and which way.
@@ -40,6 +41,8 @@ pub enum Outcome {
     Conflict(Vec<String>),
     /// A pick of a commit the base already contains.
     InBase,
+    /// Not made, since it takes out the fix for these CVEs (`reopen`).
+    Reopens(Vec<String>),
 }
 
 /// One item with its subject and outcome, in application order.
@@ -66,6 +69,8 @@ pub struct Config {
     /// CVE index; when given, a revert's message names the CVEs its target introduces and a pick's the
     /// CVEs it fixes, unless the item already carries a note.
     pub cves: Option<CveIndex>,
+    /// Commits carried even when that opens a CVE again. Needs `cves` to have an effect.
+    pub may_reopen: std::collections::HashSet<String>,
 }
 
 /// The result of an export.
@@ -112,10 +117,46 @@ pub fn stamped_dir(parent: &Path) -> PathBuf {
     ))
 }
 
+/// The export was stopped before it wrote its patches or branch. A typed error, so a caller can tell
+/// a stop from a failure.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stopped; nothing was written")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
 /// Run the export described by `cfg`.
 pub fn run(cfg: &Config) -> Result<Export> {
+    run_until(cfg, &mut || false)
+}
+
+/// `run`, ended with `Stopped` once `stop` answers true. It is asked before each commit; the stack
+/// lives in a throwaway work tree until the last one, so a stop leaves no patch and no branch.
+pub fn run_until(cfg: &Config, stop: &mut dyn FnMut() -> bool) -> Result<Export> {
     let repo = &cfg.repo;
     let base = git::resolve(repo, &cfg.base)?;
+
+    // The CVEs the picks fix: a revert may make room for another fix of the same one.
+    let mut picks: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(idx) = &cfg.cves {
+        for it in cfg.items.iter().filter(|i| i.direction == Direction::Pick) {
+            let sha = git::resolve(repo, &it.sha)?;
+            let fixes = reopen::fixes(repo, &sha, idx);
+            picks.push((sha, fixes));
+        }
+    }
+    let series = reopen::series(repo, &base);
+    let reopens = |sha: &str, direction: Direction| -> Vec<String> {
+        let Some(idx) = cfg.cves.as_ref().filter(|_| !cfg.may_reopen.contains(sha)) else {
+            return Vec::new();
+        };
+        reopen::loss(repo, &(sha.to_string(), direction), idx, &series).open(&picks)
+    };
 
     // Split, classify against the base, and order.
     let mut steps: Vec<Step> = Vec::new();
@@ -138,7 +179,9 @@ pub fn run(cfg: &Config) -> Result<Export> {
             // A revert of a commit outside the base is still attempted: vendor trees often carry an
             // upstream change under another sha (the sweep's `already_applied`), and reversing the
             // upstream commit's patch removes that copy. When the change is absent the result is empty.
-            _ => None,
+            _ => Some(reopens(&sha, it.direction))
+                .filter(|c| !c.is_empty())
+                .map(Outcome::Reopens),
         };
         match skip {
             Some(outcome) => steps.push(step(repo, item, outcome)?),
@@ -168,6 +211,12 @@ pub fn run(cfg: &Config) -> Result<Export> {
     let mut applied: Vec<Step> = Vec::new();
     let mut number = 1usize;
     for sha in order {
+        if stop() {
+            drop(wt);
+            // The patches of an independent export are written one by one.
+            std::fs::remove_dir_all(&cfg.out_dir).ok();
+            return Err(Stopped.into());
+        }
         let item = by_sha
             .remove(&sha)
             .expect("ordered sha comes from the item set");
@@ -182,6 +231,7 @@ pub fn run(cfg: &Config) -> Result<Export> {
             }
         }
         let msg = commit_message(repo, &item.sha, item.direction, item.note.as_deref())?;
+        let before = git::worktree_head(wt.path())?;
         let outcome = match git::stack_commit(wt.path(), &item.sha, item.direction, &msg)? {
             StackStep::Committed if cfg.independent => {
                 let files = git::format_patch(wt.path(), &base, &cfg.out_dir, number)?;
@@ -193,6 +243,13 @@ pub fn run(cfg: &Config) -> Result<Export> {
             StackStep::Empty => Outcome::Empty,
             StackStep::Conflict { files } => Outcome::Conflict(files),
         };
+        // The list shows a revert that conflicts; a failure to keep that does not stop the export.
+        if item.direction == Direction::Revert {
+            let _ = match &outcome {
+                Outcome::Conflict(files) => crate::refused::note(repo, &item.sha, &before, files),
+                _ => crate::refused::note(repo, &item.sha, &before, &[]),
+            };
+        }
         applied.push(step(repo, item, outcome)?);
     }
 
@@ -218,6 +275,18 @@ pub fn run(cfg: &Config) -> Result<Export> {
                 crate::gate::place_branch(repo, name, &git::worktree_head(wt.path())?, "export")?
                     .ok()?;
                 branch = Some(name.clone());
+                // A change picked again is wanted again (docs/verbs.md L4).
+                let again: Vec<crate::leave_out::Key> = applied
+                    .iter()
+                    .filter(|s| matches!(s.outcome, Outcome::Written(_)))
+                    .map(|s| Ok((git::resolve(repo, &s.item.sha)?, s.item.direction)))
+                    .collect::<Result<_>>()?;
+                crate::leave_out::put_back(repo, &again)?;
+                let asked: Vec<crate::leave_out::Key> = again
+                    .into_iter()
+                    .filter(|(s, _)| cfg.may_reopen.contains(s))
+                    .collect();
+                reopen::allow(repo, &asked)?;
             }
         }
     }
@@ -272,7 +341,7 @@ pub fn base_verdicts(
                 Outcome::Conflict(files) => {
                     out.push((s.item.sha.clone(), Status::Conflict, files.clone()))
                 }
-                Outcome::Written(_) | Outcome::InBase => {}
+                Outcome::Written(_) | Outcome::InBase | Outcome::Reopens(_) => {}
             }
         }
         if matches!(s.outcome, Outcome::Written(_)) && !independent {
@@ -282,12 +351,16 @@ pub fn base_verdicts(
     out
 }
 
-/// `reverts` in the order to revert them on `base`: newest first by ancestry, so a commit built
-/// on another is reverted before it. An upstream commit the tree carries under another sha is
+/// `reverts` in the order to revert them on `base`: from the base back to the oldest, so a commit
+/// built on another is reverted before it. An upstream commit the tree carries under another sha is
 /// ordered in the place of that copy (`survey::tree_copy`), so the tree commits built on the copy
 /// (a follow-up fix still using what it added) are reverted before it. A copy given itself is
-/// ordered as itself. Used by every flow that stacks reverts (export, the secure worker).
+/// ordered as itself. One the tree names no copy of has no place in it and comes first. Used by
+/// every flow that stacks reverts (export, squish, the secure worker).
 pub fn order_reverts(repo: &Path, base: &str, reverts: &[String]) -> Result<Vec<String>> {
+    if reverts.len() < 2 {
+        return Ok(reverts.to_vec());
+    }
     let stand_in: std::collections::HashMap<String, String> = reverts
         .iter()
         .filter(|sha| !git::is_ancestor(repo, sha, base).unwrap_or(true))
@@ -304,8 +377,14 @@ pub fn order_reverts(repo: &Path, base: &str, reverts: &[String]) -> Result<Vec<
                 .unwrap_or_else(|| sha.clone())
         })
         .collect();
-    Ok(git::order_newest_first(repo, &proxies)?
+    let placed = git::order_from_tip(repo, base, &proxies)?;
+    let outside: Vec<String> = proxies
         .into_iter()
+        .filter(|p| !placed.contains(p))
+        .collect();
+    Ok(git::order_newest_first(repo, &outside)?
+        .into_iter()
+        .chain(placed)
         .map(|p| stand_in.get(&p).cloned().unwrap_or(p))
         .collect())
 }
@@ -399,6 +478,9 @@ pub fn summary_text(e: &Export, independent: bool) -> String {
             },
             Outcome::Conflict(files) => format!("CONFLICT: {}", files.join(", ")),
             Outcome::InBase => "skipped: already in the base".into(),
+            Outcome::Reopens(cves) => {
+                format!("NOT MADE: {}", reopen::why(st.item.direction, cves))
+            }
         };
         let _ = writeln!(s, "{dir} {}  {}  -> {what}", st.short, st.subject);
     }

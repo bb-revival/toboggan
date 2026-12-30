@@ -165,4 +165,4 @@ case ":$PATH:" in
 esac
 echo
 echo "Done. Run 'toboggan' (the browser), 'toboggan -d' (background worker only),"
-echo "'toboggan self-update' (pull + rebuild)."
+echo "'toboggan self-update' (pull, rebuild, restart what runs)."

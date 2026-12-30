@@ -23,10 +23,11 @@ conflict.
 
 ## `I` in the browser
 
-1. Your marks, at most `BKT_BATCH` (25), oldest upstream first, are exported as a side branch. Any
-   more stay marked for the next batch.
+1. Your marks, at most `BKT_BATCH` (25), are exported as a side branch, taken from the base
+   outwards: reverts newest first, then picks oldest first. A commit that
+   does not apply stays marked and is named in the report.
 2. Every batch (`toboggan/*` exports; not results, the preview or the chain), that one
-   included, is replayed with `squish --continue` onto the newest built result when the checked-out
+   included, is replayed (the reverts of all batches first, from the base back to the oldest) with `squish --continue` onto the newest built result when the checked-out
    branch is an ancestor of it (the base the last `I` advanced to), else onto the checked-out
    branch; commits whose source the base already carries are not replayed again. The result is
    built:
@@ -40,6 +41,8 @@ conflict.
 4. The base moves onto the result and the next sweep starts in the background; the finished view
    stays up with its report scrollable (`j`/`k`) until `Esc`. The list marks each commit's outcome,
    and the report (under `o`) lists every drop with its reason.
+   With more marks than one batch holds, the next batch starts by itself on the new base instead,
+   until every mark is through; the sweep follows the last. `Esc` stops at the batch it is in.
 5. `M` merges the newest result into your branch when it holds every batch, else integrates
    strictly first ([verbs.md](verbs.md) M1, M2).
 

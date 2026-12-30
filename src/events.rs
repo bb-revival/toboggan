@@ -81,6 +81,9 @@ pub enum Event {
         /// A report file written, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report: Option<PathBuf>,
+        /// Where a command run as a job archived its output (`job.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archived: Option<PathBuf>,
     },
 }
 
@@ -150,7 +153,9 @@ pub fn emit(event: &Event) {
 }
 
 /// Emit `finished`. Only the first call counts, so the module that knows the outcome reports it
-/// and `cli::main`'s fallback (ok / failed from the return value) stays silent.
+/// and `cli::main`'s fallback (ok / failed from the return value) stays silent. A command run as a
+/// job settles it first (`job::settle`): a reader that sees the event finds the report in place, and
+/// output printed after this call is not in it.
 pub fn finish(
     outcome: Outcome,
     reason: Option<&str>,
@@ -162,13 +167,16 @@ pub fn finish(
     if FINISHED.swap(true, Ordering::SeqCst) {
         return;
     }
+    let summary = summary.into();
+    let archived = crate::job::settle(outcome, &summary);
     emit(&Event::Finished {
         outcome,
         reason: reason.map(str::to_string),
-        summary: summary.into(),
+        summary,
         branch: branch.map(str::to_string),
         head: head.map(str::to_string),
         report: report.map(|p| p.to_path_buf()),
+        archived,
     });
 }
 
@@ -212,6 +220,7 @@ mod tests {
             branch: None,
             head: None,
             report: None,
+            archived: None,
         };
         let s = serde_json::to_string(&e).unwrap();
         assert_eq!(

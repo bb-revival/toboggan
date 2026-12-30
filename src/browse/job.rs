@@ -10,13 +10,17 @@ impl App {
         // then counts as running in this same tick.
         let fg = self.tick_job();
         let sweep = self.tick_sweep();
-        sweep || fg
+        sweep || fg || self.round_due()
     }
 
     /// Read a job's new output and events and note when it was last heard from.
     fn poll(job: &mut Job) {
         if let Some(d) = job.detached.as_mut() {
             d.drain(&job.output, &job.events);
+        }
+        if let Some(log) = job.log.as_mut() {
+            let new = log.read();
+            lock(&job.output).extend(new);
         }
         job.tail.poll();
         let n = lock(&job.output).len();
@@ -34,8 +38,8 @@ impl App {
         let Some(d) = job.detached.as_ref() else {
             return job.child.as_mut()?.try_wait().ok().flatten();
         };
-        if let Some((outcome, _, _)) = job.finished_event() {
-            let code = if outcome == crate::events::Outcome::Failed {
+        if let Some(end) = job.finished_event() {
+            let code = if end.outcome == crate::events::Outcome::Failed {
                 1
             } else {
                 0
@@ -57,43 +61,45 @@ impl App {
         }
     }
 
-    /// The outcome a finished job reported, and the text kept as its report: saved where its
-    /// kind keeps it and archived for `o` and `O`.
+    /// The outcome a finished job reported. The job keeps its own report (`job::settle`); one that
+    /// died before it could has its output kept here.
     fn finish_report(
         &self,
         job: &Job,
         st: std::process::ExitStatus,
     ) -> (crate::events::Outcome, Option<String>, String) {
-        let report: Vec<String> = lock(&job.output).clone();
+        let end = job.finished_event();
+        let settled = end.as_ref().is_some_and(|e| e.archived);
         // The outcome as the child reported it; a child that died without reporting one failed.
-        let (outcome, reason, summary) = job.finished_event().unwrap_or((
-            crate::events::Outcome::Failed,
-            None,
-            format!("{} exited ({st}) without reporting an outcome", job.label),
-        ));
-        // The child's report outlives the job view (closed by Esc, replaced by the next job, or
-        // cleared by K): it is kept as a file that `o` opens.
-        let kind = match job.kind {
-            JobKind::Squish { integrate: true } => "integrate",
-            JobKind::Squish { integrate: false } => "squish",
-            JobKind::Sweep => "sweep",
+        let (outcome, reason, summary) = match end {
+            Some(e) => (e.outcome, e.reason, e.summary),
+            None => (
+                crate::events::Outcome::Failed,
+                None,
+                format!("{} exited ({st}) without reporting an outcome", job.label),
+            ),
         };
-        let saved = match job.kind {
-            JobKind::Squish { integrate: true } => {
-                self.integrate_dir().ok().map(|d| d.join("report.txt"))
-            }
-            JobKind::Squish { integrate: false } => self.squish_report_path().ok(),
-            JobKind::Sweep => job
-                .results
-                .as_deref()
-                .and_then(Path::parent)
-                .map(|d| d.join("sweep-report.txt")),
-        };
-        let text = report.join("\n") + "\n";
-        if let Some(path) = saved {
-            let _ = std::fs::write(&path, &text);
+        if settled {
+            return (outcome, reason, summary);
         }
-        let _ = crate::archive::keep(&self.cat.repo, kind, &summary, &text);
+        let (kind, report) = match job.kind {
+            JobKind::Squish { integrate: true } => (
+                "integrate",
+                self.integrate_dir().ok().map(|d| d.join("report.txt")),
+            ),
+            JobKind::Squish { integrate: false } => ("squish", self.squish_report_path().ok()),
+            JobKind::Sweep => (
+                "sweep",
+                job.results
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(crate::spine::sweep_report),
+            ),
+        };
+        if let Some(report) = report {
+            let text = lock(&job.output).join("\n") + "\n";
+            crate::job::keep(&self.cat.repo, kind, &report, &summary, &text);
+        }
         (outcome, reason, summary)
     }
 
@@ -136,26 +142,21 @@ impl App {
             }
             return true;
         };
+        // What it wrote between the read above and its end, its `finished` event among it.
+        Self::poll(job);
         job.status = Some(st);
         job.current = None;
         job.tail.poll();
         job.tail.record_count();
-        if job.detached.is_none() {
-            // The reader threads may still be draining the pipes; give them a moment.
-            thread::sleep(Duration::from_millis(50));
-        }
-        let Some(job) = self.sweep.take() else {
+        let Some(mut job) = self.sweep.take() else {
             return false;
         };
         let (outcome, reason, summary) = self.finish_report(&job, st);
         let reported_ok = st.success() && outcome == crate::events::Outcome::Ok;
+        job.ok = reported_ok;
         let label = job.label.clone();
+        let staged = matches!(job.scope, Some((SweepScope::Staged, _)));
         let stopped = job.stopping || outcome == crate::events::Outcome::Stopped;
-        if st.success() && !stopped {
-            if let Some(m) = job.marker.clone() {
-                let _ = std::fs::remove_file(m);
-            }
-        }
         if let Some(run) = job.results.as_deref().and_then(Path::parent) {
             let _ = std::fs::remove_file(crate::spine::shared_dir(run).join(SWEEP_RECORD));
         }
@@ -173,16 +174,20 @@ impl App {
         let base_moved =
             outcome == crate::events::Outcome::Refused && reason.as_deref() == Some("base_moved");
         let msg = if stopped {
-            "sweep STOPPED; verdicts so far are kept.  S resumes it (same entry), J shows it"
+            "sweep STOPPED; verdicts so far are kept.  'S' resumes it (same entry), 'J' shows it"
                 .to_string()
+        } else if reported_ok && staged {
+            self.refresh_done()
         } else if reported_ok {
-            format!("sweep finished ({label}); list updated.  J shows its report, O all reports")
+            format!(
+                "sweep finished ({label}); list updated.  'J' shows its report, 'O' all reports"
+            )
         } else if base_moved {
             "sweep refused: this run was made against another base. S, then redo, re-sweeps it \
              against the current base"
                 .to_string()
         } else {
-            format!("sweep failed ({st}): {summary}  J shows it, S runs it again")
+            format!("sweep failed ({st}): {summary}  'J' shows it, 'S' runs it again")
         };
         // Closing the job view in front shows the sweep's report (`close_job_view`).
         self.sweep_unseen = !self.sweep_view;
@@ -206,16 +211,18 @@ impl App {
         let Some(st) = Self::exited(job) else {
             return true;
         };
+        // What it wrote between the read above and its end.
+        Self::poll(job);
         job.status = Some(st);
         job.current = None;
-        job.tail.poll();
         job.tail.record_count();
-        // The reader threads may still be draining the pipes; give them a moment.
+        // The reader thread may still be draining the event pipe; give it a moment.
         thread::sleep(Duration::from_millis(50));
         let Some(job) = self.job.take() else {
             return false;
         };
-        let (outcome, _, summary) = self.finish_report(&job, st);
+        let (outcome, reason, summary) = self.finish_report(&job, st);
+        let stopped = job.stopping;
         self.job = Some(job);
         let reported_ok = st.success() && outcome == crate::events::Outcome::Ok;
         let Some(job) = self.job.as_mut() else {
@@ -232,7 +239,14 @@ impl App {
             return false;
         };
         let verdict = summary.clone();
-        let ok = reported_ok;
+        // Everything in the list's base was left out, so nothing remained to build: work goes on
+        // from the work branch, as after a pull with nothing left to stack.
+        let emptied = integrate
+            && st.success()
+            && outcome == crate::events::Outcome::Nothing
+            && crate::leave_out::held_by(&self.cat.repo, &self.cat.base)
+                .is_ok_and(|h| !h.is_empty());
+        let ok = reported_ok || emptied;
         job.ok = ok;
         // A merge's integrate (docs/verbs.md M2) merges its result once it builds; a green
         // integrate is kept working on at once (I3): the base moves onto its branch and the next
@@ -241,21 +255,46 @@ impl App {
         let branch_ref = format!("refs/heads/{label}");
         let written = crate::git::resolve(&self.cat.repo, &branch_ref).is_ok();
         let merge_after = job.merge_after;
+        self.round_ended(&verdict);
+        // A batch with nothing left of it does not hold up those after it; a stop or a failure
+        // does.
+        let nothing_left =
+            outcome == crate::events::Outcome::Nothing || reason.as_deref() == Some("all_dropped");
+        if integrate && !ok && !stopped && nothing_left {
+            if self.queue_round() {
+                return true;
+            }
+            // The last batch: the sweep the earlier ones held back starts.
+            if self.finish_moved_rounds() {
+                return false;
+            }
+        }
+        let Some(job) = self.job.as_mut() else {
+            return false;
+        };
         if ok && merge_after && written {
             job.kept = true;
             self.merge_branch(&label);
             return false;
         }
-        if ok && integrate && written {
+        if ok && integrate {
+            // A pull with nothing left to stack writes no result: work goes on from the work
+            // branch it moved.
+            let target = if written {
+                label
+            } else {
+                crate::work::label(&self.cat.repo)
+            };
             job.kept = true;
-            self.keep_working(&label, Some(verdict));
-            return false;
+            self.keep_working(&target, Some(verdict));
+            return self.round_due();
         }
+        let left = self.drop_rounds();
         if ok && !integrate {
             self.say(
                 format!(
                     "{verdict}  [{label}]  check it out to build and boot it outside the tool; \
-                     nothing was built or merged.  Esc leaves"
+                     nothing was built or merged.  'Esc' leaves"
                 ),
                 false,
             );
@@ -263,13 +302,13 @@ impl App {
             self.say(
                 format!(
                     "{verdict}  [{label}]  nothing merged: fix or drop the commits named in the \
-                     report, then M again  (o shows the report)"
+                     report, then 'M' again  ('o' shows the report)"
                 ),
                 true,
             );
         } else {
             self.say(
-                format!("{verdict}  [{label}]  (o shows the report)  Esc closes"),
+                format!("{verdict}  [{label}]  ('o' shows the report)  'Esc' closes{left}"),
                 true,
             );
         }
@@ -287,7 +326,7 @@ impl App {
     /// `J`: show or hide the background sweep in the right pane. The list keeps the keys.
     pub(super) fn toggle_sweep_view(&mut self) {
         if self.sweep.is_none() {
-            self.say("no sweep has run in this session: S starts one", true);
+            self.say("no sweep has run in this session: 'S' starts one", true);
             return;
         }
         self.sweep_view = !self.sweep_view;
@@ -304,23 +343,33 @@ impl App {
 
     /// Close the foreground job's view. A background sweep that ended unseen is shown in its
     /// place, so its report is read next (Esc closes that too).
+    /// A job started from the overview returns there, on the state it left behind; the sweep's
+    /// report is then under it.
     pub(super) fn close_job_view(&mut self) {
-        self.job = None;
+        let back = self.job.take().is_some_and(|j| j.from_overview);
         self.status.clear();
+        if back {
+            if self.sweep_unseen && self.sweep.is_some() {
+                self.sweep_unseen = false;
+                self.sweep_view = true;
+            }
+            self.open_overview();
+            return;
+        }
         if self.sweep_unseen && self.sweep.is_some() {
             self.sweep_unseen = false;
             self.sweep_view = true;
-            self.say("the sweep's report: J or Esc closes it", false);
+            self.say("the sweep's report: 'J' or 'Esc' closes it", false);
         }
     }
 
-    /// Keys while a job view is up: Esc / q stop a running job (SIGINT to the child, which forwards it
-    /// to its build) or close a finished one.
+    /// Keys while a job view is up: Esc stops a running job (SIGINT to the child, which forwards it
+    /// to its build) or closes a finished one.
     pub(super) fn job_key(&mut self, key: KeyEvent) -> Outcome {
         let Some(job) = self.job.as_mut() else {
             return Outcome::Continue;
         };
-        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+        if key.code == KeyCode::Esc {
             if job.status.is_none() {
                 // Every Esc sends the stop again: the child forwards each one to the build it is
                 // running, and a step that ignored the first (a checkout) takes the next.
@@ -332,11 +381,17 @@ impl App {
                     if again {
                         "stop sent again; the job ends after its current step"
                     } else {
-                        "stopping: the job ends after its current step (Esc sends the stop again)"
+                        "stopping: the job ends after its current step ('Esc' sends the stop again)"
                     },
                     false,
                 );
             } else {
+                // Between two batches Esc stops the ones left.
+                if self.round_due() {
+                    let left = self.drop_rounds();
+                    self.say(format!("stopped.{left}"), false);
+                    return Outcome::Continue;
+                }
                 self.close_job_view();
             }
             return Outcome::Continue;
@@ -345,21 +400,29 @@ impl App {
             return Outcome::Continue;
         }
         if job.status.is_some() {
-            // A finished job's view stays until it is left on purpose (Esc, h, left arrow), so
+            // A finished job's view stays until it is left on purpose (Esc), so
             // its report can be read and scrolled. Other keys still reach the list beside it
             // (marking, unmarking, the next job) with the view kept open; a key that starts
             // another job replaces it.
             // `h` opens the related popup on the selected row with the view kept, so the commits
-            // a report names can be picked while it is read; Left (and Esc) leave the view.
-            if key.code == KeyCode::Left {
-                self.close_job_view();
+            // a report names can be picked while it is read; only Esc leaves the view.
+            // `q` would reach the list and quit the browser with its marks, so it only says so.
+            if key.code == KeyCode::Char('q') {
+                self.say("'Esc' closes this view; 'q' quits from the list", false);
                 return Outcome::Continue;
             }
-            if key.code == KeyCode::Char('h') {
+            if matches!(key.code, KeyCode::Char('h') | KeyCode::Left) {
                 self.open_related_picker();
                 return Outcome::Continue;
             }
-            let kept = self.job.take();
+            let mut kept = self.job.take();
+            if key.code == KeyCode::Char('V') {
+                // The overview is opened over this view: closing the view later need not open it
+                // again.
+                if let Some(j) = kept.as_mut() {
+                    j.from_overview = false;
+                }
+            }
             let out = self.handle_key(key);
             if self.job.is_none() && self.pending.is_none() {
                 self.job = kept;
@@ -367,7 +430,7 @@ impl App {
             return out;
         }
         self.say(
-            "a job is running: j/k scroll its output, Esc stops it; the list is back when it ends",
+            "a job is running: 'j'/'k' scroll its output, 'Esc' stops it; the list is back when it ends",
             false,
         );
         Outcome::Continue
@@ -405,7 +468,8 @@ impl App {
         match job.status {
             None if job.heard.0.elapsed() >= QUIET_AFTER => Style::new().fg(Color::Yellow),
             None => Style::new().fg(Color::Cyan),
-            Some(_) if self.status_is_error => Style::new().fg(Color::Red),
+            // The job's own outcome: the status line may by then speak of something else.
+            Some(_) if !job.ok && !job.stopping => Style::new().fg(Color::Red),
             Some(_) => Style::new().fg(Color::Green),
         }
     }
@@ -419,17 +483,18 @@ impl App {
         let quiet = job.heard.0.elapsed();
         let state = match job.status {
             None if job.stopping => format!(
-                "stopping {} (Esc sends the stop again)",
+                "stopping {} ('Esc' sends the stop again)",
                 short_duration(job.stop_sent.map_or(Duration::ZERO, |t| t.elapsed()))
             ),
             None if quiet >= QUIET_AFTER => format!(
-                "running {}, NO OUTPUT for {} (Esc stops)",
+                "running {}, NO OUTPUT for {} ('Esc' stops)",
                 short_duration(job.started.elapsed()),
                 short_duration(quiet)
             ),
             None => format!("running {}", short_duration(job.started.elapsed())),
-            Some(_) if job.stopping => "STOPPED  (r resumes, Esc back)".to_string(),
-            Some(_) if !self.status_is_error => "done".to_string(),
+            Some(_) if job.stopping => "STOPPED  ('r' resumes, 'Esc' back)".to_string(),
+            Some(_) if job.ok => "done".to_string(),
+            Some(st) if st.success() => "ended, not green (see the report)".to_string(),
             Some(st) => format!("failed ({st})"),
         };
         let border = self.job_border(job);
@@ -454,13 +519,22 @@ impl App {
                 .collect()
         };
         let text_lines = |lines: &[String], rows: usize, width: usize, color: bool| -> Vec<Line> {
-            job.text_rows.set(rows);
-            let end = lines.len().saturating_sub(rows);
-            let skip = job.scroll.map_or(end, |s| s.min(end));
-            lines
+            // Long lines go on over the next rows, so that all of a report can be read.
+            let wrapped: Vec<(&String, String)> = lines
                 .iter()
+                .flat_map(|l| {
+                    crate::text::wrap_line(l, width)
+                        .into_iter()
+                        .map(move |row| (l, row))
+                })
+                .collect();
+            job.text_rows.set((rows, wrapped.len()));
+            let end = wrapped.len().saturating_sub(rows);
+            let skip = job.scroll.map_or(end, |s| s.min(end));
+            wrapped
+                .into_iter()
                 .skip(skip)
-                .map(|l| {
+                .map(|(l, row)| {
                     let style = if !color {
                         Style::new()
                     } else if l.contains("— builds") || l.contains("-> builds") {
@@ -474,7 +548,7 @@ impl App {
                     } else {
                         Style::new()
                     };
-                    Line::from(Span::styled(crate::text::clip(l, width), style))
+                    Line::from(Span::styled(row, style))
                 })
                 .collect()
         };
@@ -487,7 +561,12 @@ impl App {
                 } else {
                     (area.height / 2).max(3)
                 };
-                let report_h = (output.len() as u16 + 2).clamp(3, cap);
+                let inner = area.width.saturating_sub(2) as usize;
+                let total: usize = output
+                    .iter()
+                    .map(|l| crate::text::wrap_line(l, inner).len())
+                    .sum();
+                let report_h = (total.min(cap as usize) as u16 + 2).clamp(3, cap);
                 // Log box, overall bar, report box: the bar sits between the two boxes so the log
                 // box's top border lines up with the list's.
                 let rows3 = Layout::vertical([
@@ -521,9 +600,9 @@ impl App {
                     parts[0],
                 );
                 let rows = report_h.saturating_sub(2) as usize;
-                let report_title = match (job.status.is_some(), output.len() > rows) {
-                    (true, true) => " report  (j/k scroll, Esc back) ",
-                    (true, false) => " report  (Esc back) ",
+                let report_title = match (job.status.is_some(), total > rows) {
+                    (true, true) => " report  ('j'/'k' scroll, 'Esc' back) ",
+                    (true, false) => " report  ('Esc' back) ",
                     _ => " report ",
                 };
                 frame.render_widget(
@@ -598,7 +677,8 @@ impl App {
         }
         // The background sweep counts as a job of the browser's own: the worker pauses for it.
         let sweeping = self.sweep.as_ref().is_some_and(|j| j.status.is_none());
-        let foreground = self.job.as_ref().is_some_and(|j| j.status.is_none()) || sweeping;
+        let foreground =
+            self.job.as_ref().is_some_and(|j| j.status.is_none()) || sweeping || self.round_due();
         if let Some(st) = crate::control::status(&self.cat.repo) {
             let base = st.base.clone();
             if !self.bg_base_ok(&base) {
@@ -617,7 +697,7 @@ impl App {
                 self.bg_for = None;
                 if !self.bg_enabled {
                     self.say(
-                        "secure worker stopped: it shares the sweep's work tree (W starts it again)",
+                        "secure worker stopped: it shares the sweep's work tree ('W' starts it again)",
                         false,
                     );
                 }
@@ -648,7 +728,8 @@ impl App {
         ];
         args.extend(crate::cli::secure_args(
             &self.cat.base,
-            &self.cat.upstream,
+            // The name, not the commit: the worker fetches the branch and follows it.
+            &self.cat.upstream_name,
             &vulns,
             self.compiled_set.as_deref(),
             &cmd,
@@ -677,7 +758,9 @@ impl App {
 
     /// Whether a job is running: the foreground job or the background sweep.
     pub fn job_running(&self) -> bool {
-        self.job.as_ref().is_some_and(|j| j.status.is_none()) || self.sweep_running()
+        self.job.as_ref().is_some_and(|j| j.status.is_none())
+            || self.sweep_running()
+            || self.round_due()
     }
 
     /// Whether the background sweep is running.
@@ -701,6 +784,9 @@ impl App {
             || self.survey_scan.is_some()
             || self.pending_scan.is_some()
             || self.tree_seek.is_some()
+            || self.secure_rows_due()
             || self.overview_sizing()
+            || self.refresh_reading()
+            || self.fetch_running()
     }
 }

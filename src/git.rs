@@ -3,6 +3,7 @@
 // cached across calls. All commands run with `-C <repo>` against the configured repository root.
 
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -614,6 +615,29 @@ pub enum Direction {
     Revert,
 }
 
+/// Merge `sha` into the detached checkout at `worktree` without committing, with rerere on. Returns the
+/// files left in conflict.
+pub fn merge_no_commit(worktree: &Path, sha: &str) -> Result<Vec<String>> {
+    let mut args: Vec<&str> = RERERE.to_vec();
+    args.extend(["merge", "--no-commit", "--no-ff", "--no-stat", sha]);
+    let out = run(worktree, &args)?;
+    if !out.status.success() && ref_value(worktree, "MERGE_HEAD")?.is_none() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("git merge {}: {}", short(sha), err.trim());
+    }
+    unmerged_files(worktree)
+}
+
+/// `merge_no_commit` with every conflict left open in the index, the ones a recorded resolution was
+/// applied to in the files as well: rerere forgets a resolution only for an open conflict.
+pub fn merge_left_open(worktree: &Path, sha: &str) -> Result<Vec<String>> {
+    let mut args: Vec<&str> = RERERE.to_vec();
+    args.extend(["-c", "rerere.autoUpdate=false", "merge", "--no-commit"]);
+    args.extend(["--no-ff", "--no-stat", sha]);
+    run(worktree, &args)?;
+    unmerged_files(worktree)
+}
+
 /// Configuration every pick and revert in a tool work tree runs with: rerere records each conflict
 /// and replays a recorded resolution (`rerere.autoUpdate` stages it), and conflict markers carry
 /// the common ancestor (`zdiff3`) for whoever resolves by hand. rerere's cache is in the common
@@ -830,6 +854,36 @@ pub fn order_newest_first(repo: &Path, shas: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Those of `shas` reachable from `tip`, from `tip` backwards to the oldest: by date as a log lists
+/// them, but never a commit before one built on it. One walk of the history, ended at the last one.
+pub fn order_from_tip(repo: &Path, tip: &str, shas: &[String]) -> Result<Vec<String>> {
+    use std::io::BufRead;
+    let mut left: std::collections::HashSet<&str> = shas.iter().map(String::as_str).collect();
+    let mut out = Vec::with_capacity(left.len());
+    if left.is_empty() {
+        return Ok(out);
+    }
+    let mut child = cmd(repo)
+        .args(["rev-list", "--date-order", tip])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("spawning git rev-list")?;
+    let stdout = child.stdout.take().context("rev-list pipe")?;
+    for line in std::io::BufReader::new(stdout).lines() {
+        let line = line?;
+        if left.remove(line.as_str()) {
+            out.push(line);
+            if left.is_empty() {
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(out)
+}
+
 /// The all-zero object id: as the expected old value of `update-ref`, it means "must not exist".
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
@@ -898,6 +952,109 @@ pub fn for_each_ref(repo: &Path, format: &str, patterns: &[&str]) -> Result<Vec<
         .collect())
 }
 
+/// Branches, local and fetched, that hold `rev` and go on above it, without those that hold `not`.
+pub fn refs_above(repo: &Path, rev: &str, not: &str) -> Result<Vec<String>> {
+    let (with, without) = (format!("--contains={rev}"), format!("--no-contains={not}"));
+    let all = ["refs/heads/", "refs/remotes/"];
+    for_each_ref(
+        repo,
+        "%(refname)",
+        &[&[with.as_str(), &without], &all[..]].concat(),
+    )
+}
+
+/// The names HEAD was switched away from (`checkout: moving from A to B`), most recent first, as its
+/// reflog records them: branches, or shas where HEAD was detached.
+pub fn left_branches(repo: &Path) -> Vec<String> {
+    git_out(repo, &["log", "-g", "--format=%gs", "HEAD", "--"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.strip_prefix("checkout: moving from "))
+        .filter_map(|l| l.split_once(" to "))
+        .map(|(from, _)| from.to_string())
+        .collect()
+}
+
+/// The remote-tracking branches that hold `sha`.
+pub fn remotes_with(repo: &Path, sha: &str) -> Result<Vec<String>> {
+    Ok(git_out(
+        repo,
+        &[
+            "for-each-ref",
+            "--contains",
+            sha,
+            "--format=%(refname:short)",
+            "refs/remotes/",
+        ],
+    )?
+    .lines()
+    .map(str::to_string)
+    .collect())
+}
+
+/// The upstream branch `name` stands for: `(name to use, commit)`. A name git knows is used as it is;
+/// otherwise the remote-tracking branches called `<remote>/<name>` are tried, since a fetched branch
+/// has no local one until it is checked out. Several that disagree are named, not guessed between.
+pub fn resolve_upstream(repo: &Path, name: &str) -> Result<(String, String)> {
+    let known = git_out(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{name}^{{commit}}"),
+        ],
+    );
+    if let Ok(sha) = known {
+        return Ok((name.to_string(), sha.trim().to_string()));
+    }
+    let refs = for_each_ref(
+        repo,
+        "%(objectname) %(refname:short)",
+        &["refs/heads", "refs/remotes"],
+    )?;
+    let all: Vec<(&str, &str)> = refs
+        .iter()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(_, b)| b.contains('/') && !b.ends_with("/HEAD"))
+        .collect();
+    let end = format!("/{name}");
+    let found: Vec<&(&str, &str)> = all.iter().filter(|(_, b)| b.ends_with(&end)).collect();
+    if let Some((sha, branch)) = found.first() {
+        if found.iter().all(|(s, _)| s == sha) {
+            return Ok((branch.to_string(), sha.to_string()));
+        }
+        let names: Vec<&str> = found.iter().map(|(_, b)| *b).collect();
+        bail!(
+            "upstream '{name}' could be any of {}: name one in full (BKT_UPSTREAM, --upstream)",
+            names.join(", ")
+        );
+    }
+    let near: Vec<&str> = all
+        .iter()
+        .map(|(_, b)| *b)
+        .filter(|b| b.contains("5.10") || b.contains(name))
+        .take(8)
+        .collect();
+    let hint = if near.is_empty() {
+        "git fetch it first".to_string()
+    } else {
+        format!("the repository has {}", near.join(", "))
+    };
+    bail!(
+        "no upstream branch '{name}' in {} ({hint}); set it with BKT_UPSTREAM or --upstream",
+        repo.display()
+    )
+}
+
+/// The parents of `sha`, first parent first.
+pub fn parents(repo: &Path, sha: &str) -> Result<Vec<String>> {
+    Ok(git_out(repo, &["log", "-n1", "--format=%P", sha])?
+        .split_whitespace()
+        .map(str::to_string)
+        .collect())
+}
+
 /// The current HEAD of a work tree as a full sha.
 pub fn worktree_head(worktree: &Path) -> Result<String> {
     Ok(git_out(worktree, &["rev-parse", "HEAD"])?
@@ -933,6 +1090,66 @@ pub fn log_range(repo: &Path, spec: &str) -> Result<Vec<RangeCommit>> {
 /// `git log` format read by `parse_range_log`: unit separators between fields, a record separator
 /// after each commit.
 const RANGE_FMT: &str = "%H%x1f%h%x1f%s%x1f%b%x1e";
+
+/// The fetched counterpart of branch `name`: its configured upstream, else the one remote-tracking
+/// branch of the same name. `None` when there is neither, or several remotes have one.
+pub fn upstream_of(repo: &Path, name: &str) -> Result<Option<String>> {
+    let set = for_each_ref(repo, "%(upstream:short)", &[&format!("refs/heads/{name}")])?;
+    if let Some(u) = set.into_iter().find(|u| !u.is_empty()) {
+        // A configured upstream that was never fetched, or is gone, resolves to nothing.
+        return Ok(resolve(repo, &u).is_ok().then_some(u));
+    }
+    let remotes = git_out(repo, &["remote"])?;
+    let mut found = Vec::new();
+    for r in remotes.lines() {
+        if ref_value(repo, &format!("refs/remotes/{r}/{name}"))?.is_some() {
+            found.push(format!("{r}/{name}"));
+        }
+    }
+    Ok(if found.len() == 1 { found.pop() } else { None })
+}
+
+/// Commits only `a` has and commits only `b` has, merges included.
+pub fn ahead_behind(repo: &Path, a: &str, b: &str) -> Result<(usize, usize)> {
+    let spec = format!("{a}...{b}");
+    let out = git_out(repo, &["rev-list", "--left-right", "--count", &spec])?;
+    let mut n = out.split_whitespace().map(|n| n.parse().unwrap_or(0));
+    Ok((n.next().unwrap_or(0), n.next().unwrap_or(0)))
+}
+
+/// The paths whose content differs between the trees of `a` and `b`, a renamed file as both.
+pub fn paths_between(repo: &Path, a: &str, b: &str) -> Result<std::collections::HashSet<String>> {
+    let out = git_out(
+        repo,
+        &["diff", "--no-renames", "--name-only", "-z", a, b, "--"],
+    )?;
+    Ok(out
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// How many files of the tree of `theirs` are missing or different in the tree of `ours`. Files only
+/// `ours` has are not counted.
+pub fn files_apart(repo: &Path, theirs: &str, ours: &str) -> Result<usize> {
+    Ok(files_differing(repo, theirs, ours)?.len())
+}
+
+/// The files `files_apart` counts.
+pub fn files_differing(repo: &Path, theirs: &str, ours: &str) -> Result<Vec<String>> {
+    let args = ["diff-tree", "-r", "--no-renames", "--diff-filter=a"];
+    let args = [&args[..], &["--name-only", "-z", theirs, ours]].concat();
+    let out = git_out(repo, &args)?;
+    let names = out.split('\0').filter(|p| !p.is_empty());
+    Ok(names.map(str::to_string).collect())
+}
+
+/// The commits of `spec` along first parents, newest first.
+pub fn first_parent_line(repo: &Path, spec: &str) -> Result<Vec<String>> {
+    let out = git_out(repo, &["rev-list", "--first-parent", spec])?;
+    Ok(out.lines().map(str::to_string).collect())
+}
 
 /// The commits on `branch` that `into` holds neither as the same commit nor as a patch-identical
 /// copy (`git log --cherry-pick --right-only into...branch`), newest first, merges excluded. A
@@ -1061,16 +1278,35 @@ fn staged_is_empty(worktree: &Path) -> Result<bool> {
 /// The stable patch id of `rev` (`git show <rev> | git patch-id --stable`): equal for two commits
 /// that make the same change, whatever their parents or messages. `None` for a commit with no diff.
 pub fn patch_id(repo: &Path, rev: &str) -> Result<Option<String>> {
-    let show = git_out(
-        repo,
-        &[
-            "show",
-            "--no-color",
-            "--no-ext-diff",
-            "--pretty=format:",
-            rev,
-        ],
-    )?;
+    patch_id_of(repo, rev, Direction::Pick)
+}
+
+/// `patch_id` of what `rev` changes in the folder `dir` (with its trailing slash), the paths taken
+/// from there; the whole diff when `dir` is empty.
+pub fn patch_id_in(repo: &Path, rev: &str, dir: &str) -> Result<Option<String>> {
+    id_of_diff(repo, rev, Direction::Pick, dir)
+}
+
+/// `patch_id` of `rev` carried in `direction`: for a revert, the id of the reversed diff, which is
+/// also the id of a commit that cleanly reverts `rev`.
+pub fn patch_id_of(repo: &Path, rev: &str, direction: Direction) -> Result<Option<String>> {
+    id_of_diff(repo, rev, direction, "")
+}
+
+fn id_of_diff(repo: &Path, rev: &str, direction: Direction, dir: &str) -> Result<Option<String>> {
+    let relative = format!("--relative={dir}");
+    let mut args = vec![
+        "show",
+        "--no-color",
+        "--no-ext-diff",
+        "--pretty=format:",
+        &relative,
+    ];
+    if direction == Direction::Revert {
+        args.push("-R");
+    }
+    args.push(rev);
+    let show = git_out(repo, &args)?;
     let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -1111,33 +1347,59 @@ pub(crate) fn merge_tree(
     ours: &str,
     theirs: &str,
 ) -> Result<std::result::Result<String, Vec<String>>> {
+    let (tree, conflicts) = merge_tree_marked(repo, ours, theirs)?;
+    Ok(if conflicts.is_empty() {
+        Ok(tree)
+    } else {
+        Err(conflicts)
+    })
+}
+
+/// As `merge_tree`, with the tree in either case: files that conflict hold git's markers in it.
+pub(crate) fn merge_tree_marked(
+    repo: &Path,
+    ours: &str,
+    theirs: &str,
+) -> Result<(String, Vec<String>)> {
     let out = run(
         repo,
         &[
+            "-c",
+            "merge.conflictStyle=diff3",
             "merge-tree",
             "--write-tree",
             "--name-only",
             "--no-messages",
+            "-z",
             ours,
             theirs,
         ],
     )?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines();
-    let tree = lines.next().unwrap_or("").trim().to_string();
+    let mut parts = text.split('\0').map(str::trim).filter(|l| !l.is_empty());
+    let tree = parts.next().unwrap_or("").to_string();
     match out.status.code() {
-        Some(0) if !tree.is_empty() => Ok(Ok(tree)),
-        Some(1) => Ok(Err(lines
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect())),
+        Some(0 | 1) if !tree.is_empty() => Ok((tree, parts.map(str::to_string).collect())),
         _ => bail!(
             "git merge-tree failed ({}): {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ),
     }
+}
+
+/// Merge `theirs` into `ours` as if `base` were their common ancestor. A stand-in commit with the
+/// tree of `ours` and `base` as its parent carries the choice, since `git merge-tree --merge-base`
+/// needs git 2.40. No ref, index or work tree is touched.
+pub(crate) fn merge_tree_from(
+    repo: &Path,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+) -> Result<(String, Vec<String>)> {
+    let tree = tree(repo, ours)?;
+    let stand_in = commit_tree(repo, &tree, &[base], "toboggan: trial merge")?;
+    merge_tree_marked(repo, &stand_in, theirs)
 }
 
 /// A commit object for `tree` with `parents` and `message`, made without touching any ref, index
@@ -1156,6 +1418,55 @@ pub(crate) fn commit_tree(
     Ok(git_out(repo, &args)?.trim().to_string())
 }
 
+/// The tree of `rev` with the content of some files replaced, written through an index of its own:
+/// no ref, and neither the index nor the work tree of the repository, is touched.
+pub(crate) fn tree_with(
+    repo: &Path,
+    rev: &str,
+    files: &std::collections::BTreeMap<String, String>,
+) -> Result<String> {
+    use std::io::Write as _;
+    let dir = common_dir(repo)?.join("benos-kernel-tool");
+    std::fs::create_dir_all(&dir)?;
+    let index = dir.join(format!("index-{}", std::process::id()));
+    let run = |args: &[&str], input: &str| -> Result<String> {
+        let mut child = cmd(repo)
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawning git {}", args[0]))?;
+        let mut stdin = child.stdin.take().context("git stdin")?;
+        stdin.write_all(input.as_bytes())?;
+        drop(stdin);
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!("git {} failed ({})", args[0], out.status);
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let made = (|| {
+        run(&["read-tree", rev], "")?;
+        let modes = run(&["ls-files", "-s"], "")?;
+        let mut list = String::new();
+        for l in modes.lines() {
+            let Some((head, path)) = l.split_once('\t') else {
+                continue;
+            };
+            if let Some(text) = files.get(path) {
+                let blob = run(&["hash-object", "-w", "--no-filters", "--stdin"], text)?;
+                let mode = head.split(' ').next().unwrap_or("100644");
+                list += &format!("{mode} {blob}\t{path}\n");
+            }
+        }
+        run(&["update-index", "--index-info"], &list)?;
+        run(&["write-tree"], "")
+    })();
+    let _ = std::fs::remove_file(&index);
+    made
+}
+
 /// Move the index and work tree of `repo` from commit `from` to commit `to` as `git checkout`
 /// does (`git read-tree -m -u`): files the two commits share unchanged keep any uncommitted edit.
 /// Refused, with nothing changed, when an edited or untracked file is one the move would
@@ -1171,6 +1482,42 @@ pub(crate) fn move_checkout(
     } else {
         Ok(Err(String::from_utf8_lossy(&out.stderr).trim().to_string()))
     }
+}
+
+/// The top directory of the checkout `repo` is in.
+pub fn toplevel(repo: &Path) -> Result<PathBuf> {
+    let out = git_out(repo, &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(out.trim_end_matches('\n')))
+}
+
+/// The paths commit `to` has and commit `from` lacks.
+pub fn added_paths(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let args = [
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--diff-filter=A",
+        "-z",
+    ];
+    let out = git_out(repo, &[&args[..], &[from, to]].concat())?;
+    Ok(paths_z(&out))
+}
+
+/// Of `paths`, those the index has.
+pub fn tracked(repo: &Path, paths: &[String]) -> Result<HashSet<String>> {
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let all = paths_z(&git_out(repo, &["ls-files", "-z"])?);
+    let want: HashSet<&String> = paths.iter().collect();
+    Ok(all.into_iter().filter(|p| want.contains(p)).collect())
+}
+
+fn paths_z(out: &str) -> Vec<String> {
+    out.split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Tracked files with uncommitted changes (staged or not), as paths.

@@ -248,15 +248,15 @@ impl Examination {
 }
 
 /// One file section of a diff: its header lines and its hunks, each hunk as raw bytes.
-struct FileDiff {
-    path: String,
+pub(crate) struct FileDiff {
+    pub(crate) path: String,
     header: Vec<u8>,
-    hunks: Vec<Vec<u8>>,
+    pub(crate) hunks: Vec<Vec<u8>>,
 }
 
 /// Split a `git diff` output into file sections and hunks. A file section without hunks (a mode
 /// change, a binary file) keeps an empty hunk list.
-fn split(diff: &[u8]) -> Vec<FileDiff> {
+pub(crate) fn split(diff: &[u8]) -> Vec<FileDiff> {
     let mut files: Vec<FileDiff> = Vec::new();
     for line in diff.split_inclusive(|&b| b == b'\n') {
         if line.starts_with(b"diff --git ") {
@@ -510,6 +510,133 @@ pub fn examine(wt: &Path, sha: &str, index: Option<&CveIndex>) -> Result<Examina
     }
     let verdict = judge(&hunks, &siblings);
     Ok(Examination {
+        verdict,
+        hunks,
+        siblings,
+        references: Vec::new(),
+        origin: None,
+    })
+}
+
+/// Lines a change is recognised by in `carried_already`: at least this many in one run need no
+/// further proof of place.
+const TELLING: usize = 3;
+
+/// How far around a run its context is looked for, in lines.
+const NEAR: usize = 12;
+
+/// Whether `line` of the tree holds the added line `want`: the same line, or one that wraps it (a
+/// field inside a KABI macro).
+fn holds(line: &str, want: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let bare = want.trim_end_matches([';', ',']);
+    line == want
+        || line
+            .match_indices(bare)
+            .any(|(i, _)| !line[..i].ends_with(word) && !line[i + bare.len()..].starts_with(word))
+}
+
+/// Whether `file` (its trimmed lines) has the result of `hunk`: each run of added lines stands in it
+/// in order, near a line of the hunk's context unless the run is long enough to speak for itself, and
+/// no run of removed lines is left as it was.
+fn result_stands(file: &[&str], hunk: &[u8]) -> bool {
+    let telling = |l: &str| l.len() >= 8;
+    let text = String::from_utf8_lossy(hunk);
+    let (mut added, mut removed): (Vec<Vec<&str>>, Vec<Vec<&str>>) = (Vec::new(), Vec::new());
+    let mut context: Vec<&str> = Vec::new();
+    let mut last = ' ';
+    for l in text.lines().skip(1) {
+        let sign = l.chars().next().unwrap_or(' ');
+        let t = l.get(1..).unwrap_or("").trim();
+        match sign {
+            '+' | '-' => {
+                let runs = if sign == '+' {
+                    &mut added
+                } else {
+                    &mut removed
+                };
+                if last != sign {
+                    runs.push(Vec::new());
+                }
+                runs.last_mut().expect("pushed above").push(t);
+            }
+            _ if telling(t) => context.push(t),
+            _ => {}
+        }
+        last = sign;
+    }
+    let again: HashSet<&str> = added.iter().flatten().copied().collect();
+    let left = removed.iter().any(|run| {
+        run.iter().any(|l| telling(l) && !again.contains(l))
+            && file.windows(run.len()).any(|w| w == run.as_slice())
+    });
+    let stands = |run: &Vec<&str>| {
+        let run: Vec<&str> = run.iter().copied().filter(|l| telling(l)).collect();
+        let Some(first) = run.first() else {
+            return true;
+        };
+        (0..file.len()).filter(|&i| holds(file[i], first)).any(|i| {
+            let mut at = i;
+            for want in &run[1..] {
+                let end = (at + 1 + NEAR).min(file.len());
+                match (at + 1..end).find(|&k| holds(file[k], want)) {
+                    Some(k) => at = k,
+                    None => return false,
+                }
+            }
+            let near = &file[i.saturating_sub(NEAR)..(at + NEAR).min(file.len())];
+            run.len() >= TELLING
+                || context.is_empty()
+                || context.iter().any(|c| near.iter().any(|l| l == c))
+        })
+    };
+    !left && added.iter().all(stands)
+}
+
+/// For a pick that applied but whose build failed on something defined twice (`excerpt`): the
+/// examination showing that the work tree, clean and without the pick, has the whole change
+/// already, or `None`. Git applies such a pick a second time when the vendor's copy stands in
+/// another place or shape, so `examine`, which asks first whether a hunk applies, cannot tell.
+pub fn carried_already(wt: &Path, sha: &str, excerpt: &str) -> Option<Examination> {
+    if crate::diagnose::defined_twice(excerpt).is_empty() {
+        return None;
+    }
+    let mut hunks = Vec::new();
+    let mut siblings: Vec<Sibling> = Vec::new();
+    for f in split(&commit_diff(wt, sha).ok()?) {
+        if f.hunks.is_empty() {
+            return None;
+        }
+        let bytes = std::fs::read(wt.join(&f.path)).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        for h in &f.hunks {
+            let mut patch = f.header.clone();
+            patch.extend_from_slice(h);
+            let state = if applies(wt, &patch, true).ok()? {
+                HunkState::Present
+            } else if result_stands(&lines, h) {
+                HunkState::Moved
+            } else {
+                return None;
+            };
+            let sibling = distinctive(wt, &f.path, h).and_then(|l| last_changed(wt, &f.path, &l));
+            if let Some(s) = &sibling {
+                if !siblings.iter().any(|x| &x.sha == s) {
+                    siblings.push(describe(wt, s, None));
+                }
+            }
+            let header = String::from_utf8_lossy(h);
+            hunks.push(Hunk {
+                file: f.path.clone(),
+                header: header.lines().next().unwrap_or_default().to_string(),
+                state,
+                sibling,
+            });
+        }
+    }
+    let verdict = judge(&hunks, &siblings);
+    verdict.is_included().then_some(Examination {
         verdict,
         hunks,
         siblings,
@@ -830,5 +957,54 @@ mod tests {
         assert_eq!(sib.tags(), "[BULK 7494 files: weak evidence]");
         sib.fix = true;
         assert_eq!(sib.tags(), "[FIX] [BULK 7494 files: weak evidence]");
+    }
+
+    #[test]
+    fn a_change_defined_twice_is_found_in_the_vendors_shape() {
+        let dir = repo();
+        let d = dir.path();
+        let twice = "h.h:9:1: error: redefinition of 'cache_up'";
+        // Upstream moves the set-up into functions of their own and adds a flag.
+        git(d, &["checkout", "-qb", "up"]);
+        let new =
+            "int cache_up(void)\n{\n\tslab = create_the_cache();\n\treturn slab ? 0 : 1;\n}\n";
+        edit(
+            d,
+            "line number 05\n",
+            "line number 05\n\tbool cache_ready;\n",
+        );
+        edit(d, "line number 20\n", &format!("line number 20\n{new}"));
+        edit(
+            d,
+            "line number 38\n",
+            "line number 38\n\terr = cache_up();\n",
+        );
+        git(d, &["commit", "-qam", "fix: one cache"]);
+        let sha = git(d, &["rev-parse", "HEAD"]);
+
+        // The vendor holds it with the function elsewhere and the flag inside a macro.
+        git(d, &["checkout", "-q", "main"]);
+        edit(
+            d,
+            "line number 05\n",
+            "line number 05\n\tKABI_USE(1, bool cache_ready);\n",
+        );
+        edit(d, "line number 30\n", &format!("line number 30\n{new}"));
+        edit(d, "line number 38\n", "vendor line\nline number 38\n");
+        git(d, &["commit", "-qam", "vendor drop"]);
+        assert!(
+            carried_already(d, &sha, twice).is_none(),
+            "the call is missing"
+        );
+        edit(
+            d,
+            "line number 38\n",
+            "line number 38\n\terr = cache_up();\n",
+        );
+        git(d, &["commit", "-qam", "vendor: call it"]);
+        let e = carried_already(d, &sha, twice).expect("carried");
+        assert!(e.verdict.is_included(), "{:?}", e.hunks);
+        // Without that evidence the hunks are not taken for present.
+        assert!(carried_already(d, &sha, "a.c:1:1: error: expected ';'").is_none());
     }
 }

@@ -527,6 +527,40 @@ fn a_stopped_config_change_sweep_resumes_without_clearing_the_build_output() {
 }
 
 #[test]
+fn a_config_change_on_a_moved_base_starts_in_a_run_directory_of_its_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, h1, u1, _u2) = repo(tmp.path());
+    let run = repo.join(".git/benos-kernel-tool/runs/before");
+    std::fs::create_dir_all(&run).unwrap();
+    let rec = serde_json::json!({
+        "base": h1, "candidate": u1, "short": &u1[..12], "subject": "", "status": "builds",
+        "changed_paths": ["a.c"],
+    });
+    std::fs::write(run.join("results.jsonl"), format!("{rec}\n")).unwrap();
+    // The branch moved since those verdicts were made; the new base has no run yet.
+    let base = commit(&repo, "z.c", "1\n", "local work");
+    let own = repo.join(format!(".git/benos-kernel-tool/runs/base-{}", &base[..12]));
+    assert!(!own.exists());
+
+    let cat = Catalog::open(&repo, "main", "upstream", Some(&run.join("results.jsonl"))).unwrap();
+    let mut app = App::new(cat, "before".into()).unwrap();
+    app.exe = env!("CARGO_BIN_EXE_toboggan").into();
+    app.build_cmd = Some("true".into());
+    app.compiled_in_run = true;
+    app.start_sweep(toboggan::browse::SweepScope::Reconfig)
+        .unwrap();
+    let start = std::time::Instant::now();
+    while app.tick() {
+        assert!(start.elapsed().as_secs() < 60, "{:?}", app.job_output());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // The commit judged on the old base is judged again on the new one.
+    let got = toboggan::results::load(&own.join("results.jsonl")).unwrap();
+    assert_eq!(got[&u1].base, base);
+    assert!(!own.join("reconfig-pending").exists());
+}
+
+#[test]
 fn a_background_sweep_leaves_the_list_live_and_s_x_stops_it() {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, _h1, _u1, _u2) = repo(tmp.path());
@@ -561,7 +595,7 @@ fn a_background_sweep_leaves_the_list_live_and_s_x_stops_it() {
     // S over the running sweep: x stops it.
     std::thread::sleep(std::time::Duration::from_millis(300));
     key(&mut app, KeyCode::Char('S'));
-    assert!(screen(&mut app).contains("x stops it"));
+    assert!(screen(&mut app).contains("'x' stops it"));
     key(&mut app, KeyCode::Char('x'));
     assert!(
         app.status_text().contains("stopping"),
@@ -729,6 +763,20 @@ fn a_config_change_resumes_over_the_list_it_started_with() {
     let state = |sha: &str| cat.state(cat.rows.iter().position(|r| r.sha == sha).unwrap());
     assert_eq!(state(&u2), State::Green, "{:?}", app.job_output());
     assert!(!run.join("reconfig-pending").exists());
+}
+
+#[test]
+fn nothing_to_sweep_is_no_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _h1, _u1, _u2) = repo(tmp.path());
+    let cat = Catalog::open(&repo, "main", "upstream", None).unwrap();
+    let mut app = App::new(cat, "default".into()).unwrap();
+    app.build_cmd = Some("true".into());
+    app.start_sweep(toboggan::browse::SweepScope::Breaks)
+        .unwrap();
+    let text = app.status_text().to_string();
+    assert!(text.starts_with("nothing to sweep"), "{text}");
+    assert!(!app.status_is_error(), "{text}");
 }
 
 #[test]
@@ -1090,16 +1138,17 @@ fn a_list_on_the_checked_out_branch_follows_a_merge_made_outside_it() {
     key(&mut app, KeyCode::Char('j'));
     let (ok, out) = toboggan(&repo, &["merge", branch.trim()]);
     assert!(ok, "{out}");
-    let head = git(&repo, &["rev-parse", "HEAD"]);
+    // The base is the newest commit merged, not the merge commit.
+    let newest = git(&repo, &["rev-parse", "HEAD^2"]);
     key(&mut app, KeyCode::Char('j'));
     let cat = app.catalog();
-    assert_eq!(cat.base, head, "{}", app.status_text());
+    assert_eq!(cat.base, newest, "{}", app.status_text());
     let row = |sha: &str| cat.rows.iter().position(|r| r.sha == sha).unwrap();
     assert!(cat.rows[row(&u1)].present());
     assert_eq!(cat.state(row(&u1)), State::OnTree);
     assert!(!cat.rows[row(&u2)].present());
     assert!(
-        app.status_text().contains("list follows it"),
+        app.status_text().contains("its newest commit"),
         "{}",
         app.status_text()
     );
@@ -1237,7 +1286,7 @@ fn the_overview_lists_a_green_integrate_merges_it_and_retires_it() {
     // The batch (I6: kept by integrate), the integrate's result and the chain branch that
     // keeping working moved (toboggan/integrated) are waiting.
     assert!(out.contains("3 toboggan branch(es) waiting"), "{out}");
-    assert!(out.contains("1 unmerged  built on HEAD"), "{out}");
+    assert!(out.contains("1 unmerged  built, not merged"), "{out}");
     assert!(out.contains("OK:"), "{out}");
     assert!(out.contains("report: "), "{out}");
 
@@ -1262,12 +1311,12 @@ fn the_overview_lists_a_green_integrate_merges_it_and_retires_it() {
     assert!(!text.contains("toboggan/integrated "), "{text}");
     assert!(
         text.lines()
-            .any(|l| l.contains("toboggan/2026") && l.contains("no build on record")),
+            .any(|l| l.contains("toboggan/2026") && l.contains("built in squish-2026")),
         "{text}"
     );
     let squish = text
         .lines()
-        .filter(|l| l.contains("built on HEAD"))
+        .filter(|l| l.contains("built, not merged"))
         .find_map(|l| {
             let at = l.find("toboggan/squish-")?;
             Some(l[at..].split_whitespace().next()?.to_string())
@@ -1275,12 +1324,12 @@ fn the_overview_lists_a_green_integrate_merges_it_and_retires_it() {
         .expect("the integrate's branch is on the bottom line");
     let bottom = text
         .lines()
-        .find(|l| l.contains(&squish) && l.contains("built on HEAD"))
+        .find(|l| l.contains(&squish) && l.contains("built, not merged"))
         .unwrap()
         .to_string();
     assert!(bottom.contains('▶') && bottom.contains("▲"), "{bottom}");
     assert!(
-        bottom.contains("+1") && bottom.contains("built on HEAD"),
+        bottom.contains("+1") && bottom.contains("built, not merged"),
         "{bottom}"
     );
     // M (M1) asks, n cancels, M y merges; the list stays on the integrated branch it moved to.
@@ -1299,7 +1348,7 @@ fn the_overview_lists_a_green_integrate_merges_it_and_retires_it() {
     let head = git(&repo, &["rev-parse", "HEAD"]);
     assert_ne!(head, before, "{}", app.status_text());
     assert!(
-        app.status_text().contains("the list stays on")
+        app.status_text().contains("the newest commit merged")
             && app.status_text().contains("2 branch(es) it holds retired"),
         "{}",
         app.status_text()
@@ -1497,4 +1546,229 @@ fn an_approved_drop_keeps_its_direction() {
     use toboggan::git::Direction;
     assert!(approved.contains(&(x.clone(), Direction::Revert)));
     assert!(!approved.contains(&(x, Direction::Pick)));
+}
+
+/// A browser on `main` with a build command that passes.
+fn browser(tmp: &Path, repo: &Path, base: &str) -> App {
+    let cat = Catalog::open(repo, base, "upstream", None).unwrap();
+    let mut app = App::new(cat, "test".into()).unwrap();
+    app.patch_dir = tmp.join("patches");
+    app.exe = env!("CARGO_BIN_EXE_toboggan").into();
+    app.build_cmd = Some("true".into());
+    app
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    app.follow_head();
+}
+
+/// A batch branch `name` off main that picks `sha`.
+fn batch(repo: &Path, name: &str, sha: &str) {
+    git(repo, &["checkout", "-q", "-b", name, "main"]);
+    git(repo, &["cherry-pick", "-x", sha]);
+    git(repo, &["checkout", "-q", "main"]);
+}
+
+/// Pump and tick until the check of the staged picks, and any sweep it starts, is over.
+fn settle(app: &mut App) {
+    let start = std::time::Instant::now();
+    loop {
+        app.pump();
+        // The overview takes in its attic sizes when it is drawn.
+        screen(app);
+        let running = app.tick();
+        if !running && !app.background_busy() {
+            app.pump();
+            if !app.tick() && !app.background_busy() {
+                return;
+            }
+        }
+        assert!(start.elapsed().as_secs() < 60, "{:?}", app.job_output());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn an_integrate_started_in_the_overview_returns_there_and_its_batches_show_built() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _h1, u1, u2) = repo(tmp.path());
+    batch(&repo, "toboggan/one", &u1);
+    batch(&repo, "toboggan/two", &u2);
+    let mut app = browser(tmp.path(), &repo, "main");
+    press(&mut app, KeyCode::Char('V'));
+    let text = screen(&mut app);
+    assert!(
+        text.contains("NEXT") && text.contains("2 batch(es) are not in a built result"),
+        "{text}"
+    );
+    assert_eq!(text.matches("not integrated yet").count(), 2, "{text}");
+    // Both selected, then I.
+    press(&mut app, KeyCode::Char('k'));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char(' '));
+    let text = screen(&mut app);
+    assert!(text.contains("I integrate + build 2 selected"), "{text}");
+    press(&mut app, KeyCode::Char('I'));
+    assert!(!screen(&mut app).contains(" Overview "));
+    finish_job(&mut app);
+    // The report stays up until Esc; the overview comes back after it.
+    assert!(!screen(&mut app).contains(" Overview "));
+    press(&mut app, KeyCode::Esc);
+    let text = screen(&mut app);
+    assert!(text.contains(" Overview "), "{text}");
+    assert_eq!(text.matches("built in squish-").count(), 2, "{text}");
+    assert!(
+        text.contains("built and holds every batch: 'M' merges"),
+        "{text}"
+    );
+    // Closed, it stays closed.
+    press(&mut app, KeyCode::Esc);
+    assert!(!screen(&mut app).contains(" Overview "));
+}
+
+#[test]
+fn the_overview_offers_merged_branches_to_the_attic_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _h1, u1, u2) = repo(tmp.path());
+    batch(&repo, "toboggan/one", &u1);
+    batch(&repo, "toboggan/two", &u2);
+    // Merged with plain git, so nothing retired it.
+    git(
+        &repo,
+        &["merge", "-q", "--no-ff", "--no-edit", "toboggan/one"],
+    );
+    let live = |repo: &Path| git(repo, &["branch", "--list", "toboggan/*"]);
+    let mut app = browser(tmp.path(), &repo, "main");
+    press(&mut app, KeyCode::Char('V'));
+    let text = screen(&mut app);
+    assert!(
+        text.contains("1 branch(es) are already merged into main (toboggan/one)"),
+        "{text}"
+    );
+    // Any key but y declines; the same set is not asked about again.
+    press(&mut app, KeyCode::Char('n'));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('V'));
+    assert!(!screen(&mut app).contains("already merged into"));
+    assert!(live(&repo).contains("toboggan/one"));
+
+    let mut app = browser(tmp.path(), &repo, "main");
+    press(&mut app, KeyCode::Char('V'));
+    press(&mut app, KeyCode::Char('y'));
+    assert!(!live(&repo).contains("toboggan/one"));
+    assert!(live(&repo).contains("toboggan/two"));
+    assert!(git(&repo, &["for-each-ref", "refs/toboggan/attic/"]).contains("attic/one-"));
+}
+
+#[test]
+fn the_overview_shows_only_the_keys_that_act_on_the_cursor_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _h1, u1, u2) = repo(tmp.path());
+    batch(&repo, "toboggan/one", &u1);
+    batch(&repo, "toboggan/two", &u2);
+    let mut app = browser(tmp.path(), &repo, "main");
+    press(&mut app, KeyCode::Char('V'));
+    press(&mut app, KeyCode::Char('D'));
+    press(&mut app, KeyCode::Char('y'));
+    // One attic cell above one batch row.
+    let text = screen(&mut app);
+    assert!(
+        text.contains("I integrate + build this batch") && text.contains("D retire"),
+        "{text}"
+    );
+    assert!(!text.contains("G reclaim"), "{text}");
+    press(&mut app, KeyCode::Char('k'));
+    let text = screen(&mut app);
+    assert!(text.contains("G reclaim disk of this entry"), "{text}");
+    assert!(
+        !text.contains("I integrate +") && !text.contains("D retire"),
+        "{text}"
+    );
+}
+
+#[test]
+fn staged_picks_are_swept_again_once_when_the_base_moved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _h1, u1, u2) = repo(tmp.path());
+    batch(&repo, "toboggan/one", &u1);
+    let state = |app: &App, sha: &str| {
+        let cat = app.catalog();
+        cat.state(cat.rows.iter().position(|r| r.sha == sha).unwrap())
+    };
+    // Never checked: the staged pick is swept, the unstaged one is not.
+    let mut app = browser(tmp.path(), &repo, "main");
+    app.check_base_on_open();
+    settle(&mut app);
+    assert!(
+        app.status_text().contains("all 1 still go onto"),
+        "{}",
+        app.status_text()
+    );
+    assert_eq!(state(&app, &u1), State::Green);
+    assert_eq!(state(&app, &u2), State::Unprocessed);
+    drop(app);
+    // Opened again on the same base: nothing runs.
+    let mut app = browser(tmp.path(), &repo, "main");
+    app.check_base_on_open();
+    settle(&mut app);
+    assert!(
+        !app.status_text().contains("staged"),
+        "{}",
+        app.status_text()
+    );
+    assert!(app.job_output().is_empty());
+    drop(app);
+    // main moves outside the tool to a tree the pick conflicts with.
+    commit(&repo, "a.c", "other\n", "local change");
+    let mut app = browser(tmp.path(), &repo, "main");
+    app.check_base_on_open();
+    settle(&mut app);
+    assert!(
+        app.status_text().contains("1 of 1 do not go onto"),
+        "{}",
+        app.status_text()
+    );
+    assert_eq!(state(&app, &u1), State::Conflict);
+    press(&mut app, KeyCode::Char('V'));
+    let text = screen(&mut app);
+    assert!(text.contains(&format!("alone: {}", &u1[..12])), "{text}");
+    // r by hand: the pick that failed is swept again.
+    press(&mut app, KeyCode::Char('r'));
+    settle(&mut app);
+    assert!(
+        app.status_text().contains("1 of 1 do not go onto"),
+        "{}",
+        app.status_text()
+    );
+}
+
+#[test]
+fn a_reset_that_leaves_the_integrated_chain_behind_is_followed_and_rechecked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _h1, u1, _u2) = repo(tmp.path());
+    commit(&repo, "l.c", "1\n", "local, dropped later");
+    batch(&repo, "toboggan/one", &u1);
+    let mut app = browser(tmp.path(), &repo, "main");
+    press(&mut app, KeyCode::Char('V'));
+    press(&mut app, KeyCode::Char('I'));
+    finish_integrate(&mut app);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    let chain = app.catalog().base.clone();
+    assert_ne!(chain, git(&repo, &["rev-parse", "main"]));
+    // The branch is reset below the base and goes another way.
+    git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    let head = commit(&repo, "m.c", "1\n", "production commit");
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.catalog().base, head, "{}", app.status_text());
+    settle(&mut app);
+    assert!(
+        app.status_text().contains("all 1 still go onto"),
+        "{}",
+        app.status_text()
+    );
+    press(&mut app, KeyCode::Char('V'));
+    let text = screen(&mut app);
+    assert!(text.contains("main moved since toboggan/squish-"), "{text}");
 }

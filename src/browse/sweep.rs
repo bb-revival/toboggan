@@ -18,7 +18,9 @@ impl App {
             SweepScope::Backlog => self.cat.backlog(),
             SweepScope::Cves => upstream
                 .filter(|&i| {
-                    (redo || self.cat.rows[i].record.is_none())
+                    (redo
+                        || self.cat.rows[i].record.is_none()
+                        || self.cat.rows[i].wrongly_irrelevant())
                         && self.cat.state(i) == State::CveFix
                 })
                 .collect(),
@@ -78,6 +80,7 @@ impl App {
                     .collect(),
                 None => Vec::new(),
             },
+            SweepScope::Staged => self.staged_set(false),
         };
         v.reverse();
         v.into_iter()
@@ -215,7 +218,7 @@ impl App {
         format!(
             "{} commits, ~{builds} builds, roughly {} at {avg}s each. The verdicts hold only for \
              this base and are discarded at the next integrate + K; 'CVE fixes not swept yet' \
-             covers what matters.  y sweeps anyway, any other key cancels",
+             covers what matters.  'y' sweeps anyway, any other key cancels",
             set.len(),
             short_duration(Duration::from_secs(secs))
         )
@@ -240,7 +243,7 @@ impl App {
                 .unwrap_or_default();
             self.open_sweep_picker_with(
                 Some(format!(
-                    " A sweep runs{at_now}: Enter replaces it with the entry, x stops it, Esc \
+                    " A sweep runs{at_now}: 'Enter' replaces it with the entry, 'x' stops it, 'Esc' \
                      keeps it "
                 )),
                 last.unwrap_or(at),
@@ -268,7 +271,7 @@ impl App {
             if again {
                 "stop sent again; the sweep ends after its current step"
             } else {
-                "stopping the sweep: it ends after its current step (x in S sends the stop again)"
+                "stopping the sweep: it ends after its current step ('x' in 'S' sends the stop again)"
             },
             false,
         );
@@ -335,6 +338,7 @@ impl App {
             items,
             cursor,
             query: String::new(),
+            typing: false,
             title,
         });
     }
@@ -380,7 +384,7 @@ impl App {
                 self.retry_known = true;
                 if self.sweep_set(scope, redo).is_empty() {
                     self.say(
-                        format!("{n} integrate break(s) marked to build again (U unmarks)"),
+                        format!("{n} integrate break(s) marked to build again ('U' unmarks)"),
                         false,
                     );
                     self.request_integrate();
@@ -395,13 +399,13 @@ impl App {
         if scope == SweepScope::Pending && !self.pending_ready() {
             self.say(
                 "still reading the unmerged toboggan/* branch picks; the count shows when done",
-                true,
+                false,
             );
             return Ok(());
         }
         let set = self.sweep_set(scope, redo);
         if set.is_empty() {
-            self.say(format!("nothing to sweep: {}", scope.describe()), true);
+            self.say(format!("nothing to sweep: {}", scope.describe()), false);
             return Ok(());
         }
         self.yield_shared_tree()?;
@@ -451,13 +455,16 @@ impl App {
             self.say(
                 format!(
                     "the background worker (pid {}) is sweeping this run (first scan); its \
-                     verdicts show as they land. W stops it",
+                     verdicts show as they land. 'W' stops it",
                     other.pid
                 ),
-                true,
+                false,
             );
             return Ok(());
         }
+        // A base that moved has a run of its own, whose directory nothing has written to yet.
+        std::fs::create_dir_all(run_dir.join("logs"))
+            .map_err(|e| anyhow::anyhow!("creating {}: {e}", run_dir.display()))?;
         if self.compiled_in_run {
             self.compiled_set = Some(run_dir.join("compiled.txt"));
         }
@@ -488,7 +495,6 @@ impl App {
             std::fs::write(&marker, "")
                 .map_err(|e| anyhow::anyhow!("writing {}: {e}", marker.display()))?;
         }
-        std::fs::create_dir_all(run_dir.join("logs"))?;
         let list = run_dir.join("browser-candidates.txt");
         std::fs::write(&list, set.join("\n") + "\n")?;
         let mut cmd = Command::new(&self.exe);
@@ -526,6 +532,10 @@ impl App {
         if redo {
             cmd.arg("--redo");
         }
+        // The sweep itself removes the marker once it completes, whether or not a browser is open.
+        if scope == SweepScope::Reconfig {
+            cmd.arg("--pending-marker").arg(&marker);
+        }
         // A warm build directory from an earlier pass makes the baseline build redundant. A config
         // change stopped before its compiled set was written was stopped in the baseline, whose
         // output is incomplete; the baseline runs again (incrementally) in that case.
@@ -553,12 +563,11 @@ impl App {
             format!("{}\n{label}\n", run_dir.display()),
         );
         let mut job = Job::sweep(child, detached, label, &run_dir);
-        job.marker = (scope == SweepScope::Reconfig).then(|| marker.clone());
         job.scope = Some((scope, redo));
         self.sweep = Some(job);
         self.sweep_view = false;
         self.sweep_unseen = false;
-        let keys = "in the background (J shows it, S replaces or stops it)";
+        let keys = "in the background ('J' shows it, 'S' replaces or stops it)";
         self.say(
             match moved_to {
                 _ if resuming => format!(
@@ -596,21 +605,23 @@ impl App {
         let detached = Detached {
             repo: self.cat.repo.clone(),
             worktree: shared.join("worktree"),
-            events_path: run_dir.join("sweep.events"),
-            log_path: run_dir.join("sweep.log"),
-            offsets: (0, 0),
-            partial: (String::new(), String::new()),
+            events: Follow::new(run_dir.join("sweep.events")),
+            log: Follow::new(run_dir.join("sweep.log")),
             launcher_only: true,
             grew: Instant::now(),
         };
         if detached.pid().is_none() {
+            if self.adopt_until.is_some_and(|t| Instant::now() < t) {
+                self.adopt_checked = false;
+                return;
+            }
             // It ended while no browser followed it; its verdicts are in its run.
             let _ = std::fs::remove_file(&record);
             return;
         }
         self.sweep = Some(Job::sweep(None, detached, label.to_string(), &run_dir));
         self.say(
-            "a sweep started earlier still runs in the background: J shows it, S replaces or \
+            "a sweep started earlier still runs in the background: 'J' shows it, 'S' replaces or \
              stops it",
             false,
         );

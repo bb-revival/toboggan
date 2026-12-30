@@ -71,6 +71,9 @@ pub struct Hit {
     pub subject: String,
     pub found: Found,
     pub by: Match,
+    /// The folder the tree keeps the kernel in (`config::Reference::dir`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dir: String,
 }
 
 impl Hit {
@@ -111,6 +114,15 @@ pub fn tips(
                     .map_err(|_| "not fetched yet: toboggan refs --fetch".to_string()),
                 (Some(_), None) => Err("the reference cache could not be created".to_string()),
             };
+            let holds = |c: &Path, t: &str| {
+                let folder = format!("{t}:{}", r.dir);
+                r.dir.is_empty()
+                    || git::git_out(c, &["rev-parse", "-q", "--verify", &folder]).is_ok()
+            };
+            let tip = tip.and_then(|t| match &cache {
+                Some(c) if !holds(c, &t) => Err(format!("no folder {} in the tree", r.dir)),
+                _ => Ok(t),
+            });
             (r.clone(), tip)
         })
         .collect()
@@ -120,7 +132,16 @@ pub fn tips(
 /// tree under work lacks: every copy or revert it holds is already applied, so a lookup in it can
 /// only report changes the examination has already accounted for.
 pub fn contained(repo: &Path, tip: &str) -> bool {
-    git::is_ancestor(repo, tip, "HEAD").unwrap_or(false)
+    // Asked in the cache, which has the commits of both. A partial kernel repository would search
+    // the network for a tip it lacks.
+    let ask = || -> Result<bool> {
+        git::is_ancestor(
+            &gate::reference_cache(repo)?,
+            tip,
+            &git::resolve(repo, "HEAD")?,
+        )
+    };
+    ask().unwrap_or(false)
 }
 
 /// The 12-character prefix used to compare abbreviated and full shas.
@@ -162,12 +183,14 @@ fn history(repo: &Path, tip: &str, paths: &[String]) -> Vec<(String, String, Str
 
 /// The newest commit among the `PATCH_ID_HISTORY` newest on `paths` from `tip` whose stable patch
 /// id (over its whole diff) is `pid`.
-fn by_patch_id(repo: &Path, tip: &str, paths: &[String], pid: &str) -> Option<String> {
+fn by_patch_id(repo: &Path, tip: &str, paths: &[String], pid: &str, dir: &str) -> Option<String> {
+    let relative = format!("--relative={dir}");
     let mut args = vec![
         "log",
         "--no-merges",
         "-p",
         "--full-diff",
+        &relative,
         "--no-color",
         "--no-ext-diff",
         "-n",
@@ -203,13 +226,14 @@ fn reverts(body: &str) -> Option<String> {
 }
 
 /// What one tree, at `tip` and seen through `repo`, did with `cand`.
-fn search(repo: &Path, tree: &str, tip: &str, cand: &Candidate) -> Option<Hit> {
+fn search(repo: &Path, tree: &Reference, tip: &str, cand: &Candidate) -> Option<Hit> {
     let hit = |sha: &str, subject: &str, found, by| Hit {
-        tree: tree.to_string(),
+        tree: tree.name.clone(),
         sha: sha.to_string(),
         subject: subject.to_string(),
         found,
         by,
+        dir: tree.dir.clone(),
     };
     if git::is_ancestor(repo, &cand.sha, tip).unwrap_or(false) {
         return Some(hit(&cand.sha, &cand.subject, Found::Verbatim, Match::Sha));
@@ -220,7 +244,12 @@ fn search(repo: &Path, tree: &str, tip: &str, cand: &Candidate) -> Option<Hit> {
         .collect();
     let named = |s: &str| keys.contains(&key(s));
     let revert_subject = format!("Revert \"{}\"", cand.subject);
-    for (sha, subject, body) in history(repo, tip, &cand.paths) {
+    let paths: Vec<String> = cand
+        .paths
+        .iter()
+        .map(|p| format!("{}{p}", tree.dir))
+        .collect();
+    for (sha, subject, body) in history(repo, tip, &paths) {
         let message = format!("{subject}\n\n{body}");
         if reverts(&body).is_some_and(|r| named(&r)) || subject == revert_subject {
             return Some(hit(&sha, &subject, Found::Reverted, Match::Provenance));
@@ -239,7 +268,7 @@ fn search(repo: &Path, tree: &str, tip: &str, cand: &Candidate) -> Option<Hit> {
         };
         if let Some(by) = by {
             let same = cand.patch_id.is_some()
-                && git::patch_id(repo, &sha).ok().flatten() == cand.patch_id;
+                && git::patch_id_in(repo, &sha, &tree.dir).ok().flatten() == cand.patch_id;
             let found = if same {
                 Found::Verbatim
             } else {
@@ -249,7 +278,7 @@ fn search(repo: &Path, tree: &str, tip: &str, cand: &Candidate) -> Option<Hit> {
         }
     }
     let pid = cand.patch_id.as_deref()?;
-    let sha = by_patch_id(repo, tip, &cand.paths, pid)?;
+    let sha = by_patch_id(repo, tip, &paths, pid, &tree.dir)?;
     let subject = git::git_out(repo, &["log", "-n1", "--format=%s", &sha]).ok()?;
     Some(hit(&sha, subject.trim(), Found::Verbatim, Match::PatchId))
 }
@@ -295,21 +324,25 @@ pub fn lookup_in(repo: &Path, sha: &str, refs: &[Reference]) -> Result<Vec<Hit>>
             continue;
         }
         // The cache sees the kernel's objects, so local and fetched tips are searched alike.
-        if let Some(h) = search(&cache, &r.name, &tip, &cand) {
+        if let Some(h) = search(&cache, &r, &tip, &cand) {
             hits.push(h);
         }
     }
     Ok(hits)
 }
 
-/// The diff of a reference tree's commit, for applying in place of the conflicting one.
-pub fn patch(repo: &Path, sha: &str) -> Result<Vec<u8>> {
+/// The diff of a reference tree's commit, for applying in place of the conflicting one: of the
+/// folder that holds the kernel, with the paths as this tree has them.
+pub fn patch(repo: &Path, hit: &Hit) -> Result<Vec<u8>> {
     let cache = gate::reference_cache(repo)?;
+    let sha = hit.sha.as_str();
+    let relative = format!("--relative={}", hit.dir);
     let out = git::run(
         &cache,
         &[
             "diff-tree",
             "-p",
+            &relative,
             "--no-color",
             "--no-ext-diff",
             "--binary",
@@ -372,6 +405,7 @@ mod tests {
             name: name.into(),
             url: None,
             branch: branch.into(),
+            dir: String::new(),
         }
     }
 
@@ -506,12 +540,13 @@ mod tests {
             name: "far".into(),
             url: Some(url),
             branch: "main".into(),
+            dir: String::new(),
         }];
         let hits = lookup_in(d, &fix, &refs).unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].sha, copy);
         assert_eq!(hits[0].found, Found::Changed);
-        let diff = String::from_utf8(patch(d, &copy).unwrap()).unwrap();
+        let diff = String::from_utf8(patch(d, &hits[0]).unwrap()).unwrap();
         assert!(diff.contains("+line 10 fixed, far style"), "{diff}");
     }
 
@@ -524,5 +559,10 @@ mod tests {
         assert_eq!(r[0], local("lineage", "lineage-23.2"));
         assert_eq!(r[1].url.as_deref(), Some("https://example.org/k.git"));
         assert_eq!(r[1].branch, "android-12");
+        let r = config::parse_references("s=https://example.org/k#LemonUI-V2.6+:kernel-5.10/");
+        assert_eq!(
+            (r[0].branch.as_str(), r[0].dir.as_str()),
+            ("LemonUI-V2.6+", "kernel-5.10/")
+        );
     }
 }

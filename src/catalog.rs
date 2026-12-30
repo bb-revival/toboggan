@@ -55,15 +55,24 @@ pub struct Row {
     /// `Some(true)` when a `(cherry picked from commit <sha>)` trailer carries it in under another sha,
     /// `Some(false)` when a `This reverts commit <sha>.` body takes it out. `None` when nothing says.
     pub in_tree: Option<bool>,
+    /// Whether the commit brings code in whole rather than changing it: a root commit
+    /// (`Linux-2.6.12-rc2`), a merge, or a bulk import (`survey::TreeHit::whole`). CVE records name
+    /// such a commit when the flaw is older than the history, so it is no introducer to revert.
+    pub whole: bool,
 }
 
 /// What a row means for the tree, in one word: the browser's colour and the list's state column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum State {
-    /// Introduces a CVE, is in the tree, and nothing in range fixes it: revert it.
+    /// Introduces a CVE, is in the tree, and no fix is published: revert it.
     CveToRevert,
+    /// Introduces a CVE and is in the tree; the upstream has no fix, another stable line does.
+    CveBackport,
     /// Introduces a CVE and is in the tree; an upstream commit not yet in the tree fixes it.
     CveOnTree,
+    /// Introduces a CVE and is in the tree; no fix is published, and a revert conflicts or reopens
+    /// another CVE: it stays.
+    CveKeep,
     /// Fixes a CVE and is not in the tree yet.
     CveFix,
     /// A CVE fix in the tree, or a CVE introducer whose fix is in the tree.
@@ -80,7 +89,8 @@ pub enum State {
     Unprocessed,
     /// In the tree (history below the base, swept as already applied, or cherry-picked into it).
     OnTree,
-    /// In the base's history, but a later commit in the base reverts it.
+    /// In the base's history, but a later commit in the base reverts it, or the code no longer holds
+    /// the CVE fix it is.
     Reverted,
     /// Touches nothing the build compiles, or swept as irrelevant.
     Irrelevant,
@@ -96,6 +106,7 @@ impl State {
         matches!(
             self,
             State::CveToRevert
+                | State::CveBackport
                 | State::CveOnTree
                 | State::CveFix
                 | State::Green
@@ -107,9 +118,11 @@ impl State {
     }
 
     /// Every state, in legend order.
-    pub const ALL: [State; 13] = [
+    pub const ALL: [State; 15] = [
         State::CveToRevert,
+        State::CveBackport,
         State::CveOnTree,
+        State::CveKeep,
         State::CveFix,
         State::CvePatched,
         State::Green,
@@ -127,7 +140,9 @@ impl State {
     pub fn label(self) -> &'static str {
         match self {
             State::CveToRevert => "CVE-REV",
+            State::CveBackport => "CVE-BACK",
             State::CveOnTree => "CVE-OPEN",
+            State::CveKeep => "CVE-KEEP",
             State::CveFix => "CVE-FIX",
             State::CvePatched => "CVE-OK",
             State::Green => "green",
@@ -155,11 +170,19 @@ impl State {
         match self {
             State::CveToRevert => (
                 "CVE to revert",
-                "in the tree, introduces a CVE, no fix in range: revert it",
+                "in the tree, introduces a CVE, no fix published: revert it",
+            ),
+            State::CveBackport => (
+                "CVE to backport",
+                "in the tree, introduces a CVE; the fix is in another stable line: backport the fix",
             ),
             State::CveOnTree => (
                 "CVE on tree",
                 "in the tree, introduces a CVE; a fix is upstream: pick the fix",
+            ),
+            State::CveKeep => (
+                "CVE kept",
+                "in the tree, introduces a CVE, no fix published; its revert conflicts or reopens a CVE",
             ),
             State::CveFix => ("CVE fix", "fixes a CVE, not in the tree yet: pick it"),
             State::CvePatched => (
@@ -198,6 +221,16 @@ pub struct Related {
     pub idx: Option<usize>,
 }
 
+/// A fix the CVE record names outside the upstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    /// The release it is in.
+    pub version: String,
+    pub sha: String,
+    /// Whether that release is of the tree's own series.
+    pub same_series: bool,
+}
+
 /// What the catalog knows about one CVE across its rows.
 #[derive(Debug, Clone, Default)]
 pub struct CveFacts {
@@ -216,6 +249,20 @@ pub struct CveFacts {
     /// (an ancestor of the base, or present since before git history). `None` when not worked out (no
     /// CVE index, or no fix available to judge).
     pub in_base: Option<bool>,
+    /// The closest fix published elsewhere, worked out for a CVE introduced in the tree that neither
+    /// the tree nor the upstream has a fix for.
+    pub elsewhere: Option<Published>,
+    /// Whether the code of the base holds the fix, from the survey. `None` when it was not looked at
+    /// or does not say.
+    pub code: Option<bool>,
+}
+
+impl CveFacts {
+    /// Whether the tree has the fix: what its code says, else whether a commit in it is one.
+    pub fn is_fixed(&self) -> bool {
+        self.code
+            .unwrap_or(!self.fixed_present.is_empty() || !self.fixed_deep.is_empty())
+    }
 }
 
 impl Row {
@@ -234,9 +281,19 @@ impl Row {
         !self.cve_fixes.is_empty()
     }
 
-    /// Whether the commit introduces a CVE.
+    /// Whether the commit introduces a CVE. A commit that brings code in whole does not, whatever
+    /// the CVE records name (`Row::whole`).
     pub fn introduces_cve(&self) -> bool {
-        !self.cve_introduces.is_empty()
+        !self.whole && !self.cve_introduces.is_empty()
+    }
+
+    /// The number of CVEs recorded against a commit that brings code in whole; zero for any other.
+    pub fn imported_cves(&self) -> usize {
+        if self.whole {
+            self.cve_introduces.len()
+        } else {
+            0
+        }
     }
 
     /// Whether the change is in the tree: what a cherry-pick or revert in the base says, else history
@@ -250,7 +307,14 @@ impl Row {
 
     /// Whether the change cannot matter to this build.
     pub fn irrelevant(&self) -> bool {
-        self.relevant == Some(false) || matches!(self.status(), Some(Status::Irrelevant))
+        self.relevant == Some(false)
+            || matches!(self.status(), Some(Status::Irrelevant)) && !self.wrongly_irrelevant()
+    }
+
+    /// Whether the sweep recorded the commit as irrelevant and the loaded compiled set says otherwise:
+    /// the record was made with a set that lacked its files, and the commit is still to be swept.
+    pub fn wrongly_irrelevant(&self) -> bool {
+        self.relevant == Some(true) && matches!(self.status(), Some(Status::Irrelevant))
     }
 
     /// Whether the subject is a revert (`Revert "…"`, with or without an ANDROID:/UPSTREAM: prefix).
@@ -263,7 +327,7 @@ impl Row {
         matches!(
             self.status(),
             Some(Status::AlreadyApplied) | Some(Status::Irrelevant)
-        )
+        ) && !self.wrongly_irrelevant()
     }
 
     /// Whether the sweep reached the commit but it could not be taken as is.
@@ -316,20 +380,25 @@ pub struct Catalog {
     tree_marks: HashMap<String, bool>,
     /// The last survey applied (see `crate::survey`), for the base and upstream loaded.
     survey: Option<crate::survey::Survey>,
+    /// The kernel series of the base (`5.10`), when its Makefile names one.
+    series: Option<String>,
+    /// Commits whose revert is known to conflict on the base, with the files (`crate::refused`).
+    refused: HashMap<String, Vec<String>>,
     /// A high-water mark set by hand (an upstream sha), in place of the derived one.
     marker: Option<String>,
 }
 
-/// The `git log` / `rev-list` format the catalog parses: sha, committer time, subject.
-const FORMAT: &str = "--format=%H%x1f%ct%x1f%s";
+/// The `git log` / `rev-list` format the catalog parses: sha, committer time, parents, subject.
+const FORMAT: &str = "--format=%H%x1f%ct%x1f%P%x1f%s";
 
 fn parse_line(line: &str, side: Side) -> Option<Row> {
-    let mut f = line.splitn(3, '\u{1f}');
+    let mut f = line.splitn(4, '\u{1f}');
     let sha = f.next()?.trim();
     if sha.len() < 40 {
         return None;
     }
     let when = f.next()?.parse().ok()?;
+    let parents = f.next()?.split_whitespace().count();
     let subject = f.next().unwrap_or("").to_string();
     Some(Row {
         sha: sha.to_string(),
@@ -341,6 +410,22 @@ fn parse_line(line: &str, side: Side) -> Option<Row> {
         cve_fixes: Vec::new(),
         cve_introduces: Vec::new(),
         in_tree: None,
+        whole: parents != 1,
+    })
+}
+
+/// The closest fix `dyad` names for a tree of `series`.
+fn published(dyad: &str, series: &[u32]) -> Option<Published> {
+    use crate::code_check::Offer;
+    let (same_series, (version, sha)) = match crate::code_check::offer(dyad, series) {
+        Offer::Series(fixes) => (true, fixes.into_iter().next()?),
+        Offer::Newer(fix) => (false, fix),
+        Offer::Unaffected | Offer::None => return None,
+    };
+    Some(Published {
+        version,
+        sha,
+        same_series,
     })
 }
 
@@ -354,21 +439,23 @@ impl Catalog {
         upstream: &str,
         results: Option<&Path>,
     ) -> Result<Catalog> {
-        let base_sha =
-            git::resolve(repo, base).with_context(|| format!("resolving base {base}"))?;
-        let up_sha = git::resolve(repo, upstream)
-            .with_context(|| format!("resolving upstream {upstream}"))?;
+        let base_sha = git::resolve(repo, base)
+            .and_then(|sha| crate::work::base_of(repo, &sha))
+            .with_context(|| format!("resolving base {base}"))?;
+        let (upstream_name, up_sha) = git::resolve_upstream(repo, upstream)?;
         let mut rows = upstream_rows(repo, &base_sha, &up_sha, results)?;
         let tree_marks = tree_marks(repo, &base_sha, &up_sha)?;
         for r in &mut rows {
             r.in_tree = tree_marks.get(&r.sha).copied();
         }
         let base_index = rows.len();
+        let series = crate::code_check::version_at(repo, &base_sha).ok();
+        let refused = crate::refused::at(repo, &base_sha);
         Ok(Catalog {
             repo: repo.to_path_buf(),
             base: base_sha,
             upstream: up_sha,
-            upstream_name: upstream.to_string(),
+            upstream_name,
             rows,
             base_index,
             history: None,
@@ -381,6 +468,8 @@ impl Catalog {
             results: results.map(Path::to_path_buf),
             tree_marks,
             survey: None,
+            series: series.map(|(s, _)| s),
+            refused,
             marker: None,
         }
         .with_census())
@@ -441,8 +530,7 @@ impl Catalog {
     /// Re-read the upstream side for another upstream ref (the loaded history, the compiled set, and the
     /// CVE index are kept). Records are re-joined from the same results file.
     pub fn set_upstream(&mut self, upstream: &str) -> Result<()> {
-        let up_sha = git::resolve(&self.repo, upstream)
-            .with_context(|| format!("resolving upstream {upstream}"))?;
+        let (name, up_sha) = git::resolve_upstream(&self.repo, upstream)?;
         let mut rows = upstream_rows(&self.repo, &self.base, &up_sha, self.results.as_deref())?;
         self.tree_marks = tree_marks(&self.repo, &self.base, &up_sha)?;
         for r in &mut rows {
@@ -453,7 +541,7 @@ impl Catalog {
         self.rows = rows;
         self.rows.extend(history);
         self.upstream = up_sha;
-        self.upstream_name = upstream.to_string();
+        self.upstream_name = name;
         // The survey and a hand-set mark were for the old range.
         self.survey = None;
         self.marker = None;
@@ -723,6 +811,15 @@ impl Catalog {
 
     /// Recompute the per-CVE facts from the loaded rows.
     pub fn rebuild_census(&mut self) {
+        // An upstream fix the history names, but the code no longer holds, is there to be picked again.
+        if let Some(sv) = &self.survey {
+            for r in &mut self.rows[..self.base_index] {
+                let gone = |c: &String| sv.code.get(c) == Some(&false);
+                if r.in_tree == Some(true) && r.fixes_cve() && r.cve_fixes.iter().all(gone) {
+                    r.in_tree = Some(false);
+                }
+            }
+        }
         let mut census: HashMap<String, CveFacts> = HashMap::new();
         for (i, r) in self.rows.iter().enumerate() {
             let present = r.present();
@@ -770,6 +867,11 @@ impl Catalog {
                         .fixed_deep
                         .push(sha.clone());
                 }
+            }
+        }
+        if let Some(sv) = &self.survey {
+            for (cve, f) in census.iter_mut() {
+                f.code = sv.code.get(cve).copied();
             }
         }
         // Whether the vulnerable code is in the base matters only where a fix is on offer: it tells a fix
@@ -849,12 +951,92 @@ impl Catalog {
                 f.in_base = verdict;
             }
         }
+        if let (Some(index), Some(series)) = (&self.cves, &self.series) {
+            let series = crate::code_check::version(series);
+            for (cve, f) in census.iter_mut() {
+                let introduced = !f.introduced_present.is_empty() || !f.introduced_deep.is_empty();
+                if introduced && !f.is_fixed() && f.fix_available.is_empty() {
+                    f.elsewhere = index.dyad(cve).and_then(|d| published(d, &series));
+                }
+            }
+        }
         self.census = census;
+    }
+
+    /// Read again which reverts are known to conflict on the base.
+    pub fn reload_refused(&mut self) {
+        self.refused = crate::refused::at(&self.repo, &self.base);
+    }
+
+    /// The files in which reverting `sha` is known to conflict on the base.
+    pub fn revert_conflict(&self, sha: &str) -> Option<&[String]> {
+        self.refused.get(sha).map(Vec::as_slice)
+    }
+
+    /// The CVEs that reverting row `idx` opens again: those it fixes and no other commit in the tree
+    /// does. None for a commit that is not in the tree or not compiled.
+    pub fn reopened_by_revert(&self, idx: usize) -> Vec<String> {
+        let r = &self.rows[idx];
+        if !r.present() || r.irrelevant() {
+            return Vec::new();
+        }
+        let alone = |c: &&String| {
+            self.census.get(*c).is_some_and(|f| {
+                f.fixed_present.iter().all(|&i| i == idx) && f.fixed_deep.is_empty()
+            })
+        };
+        r.cve_fixes.iter().filter(alone).cloned().collect()
+    }
+
+    /// Whether introducer `sha` has to stay for want of a revert: its revert is known to conflict,
+    /// or reopens a CVE.
+    fn must_stay(&self, sha: &str, idx: Option<usize>) -> bool {
+        // An introducer deeper than the rows read is judged by what the survey found it to fix.
+        let reopens = match idx {
+            Some(i) => !self.reopened_by_revert(i).is_empty(),
+            None => {
+                let hit = self.survey.as_ref().and_then(|s| s.tree.get(sha));
+                hit.is_some_and(|h| h.fixes.iter().any(|c| self.fixed_only_by(c, sha)))
+            }
+        };
+        reopens || self.refused.contains_key(sha)
+    }
+
+    /// Whether history commit `sha`, not read as a row, is the one fix of `cve` in the tree.
+    fn fixed_only_by(&self, cve: &str, sha: &str) -> bool {
+        self.census
+            .get(cve)
+            .is_some_and(|f| f.fixed_present.is_empty() && f.fixed_deep.iter().all(|s| s == sha))
+    }
+
+    /// What `f`, the facts of a CVE that `sha` introduced in the tree, asks for. `None` when the
+    /// fixes touch no compiled file.
+    fn open_state(&self, f: &CveFacts, sha: &str, idx: Option<usize>) -> Option<State> {
+        if f.is_fixed() {
+            Some(State::CvePatched)
+        } else if !f.fix_available.is_empty() {
+            (!self.compiled_fixes(f).is_empty()).then_some(State::CveOnTree)
+        } else if f.elsewhere.is_some() {
+            Some(State::CveBackport)
+        } else if self.must_stay(sha, idx) {
+            Some(State::CveKeep)
+        } else {
+            Some(State::CveToRevert)
+        }
     }
 
     /// What the catalog knows about `cve`.
     pub fn cve_facts(&self, cve: &str) -> Option<&CveFacts> {
         self.census.get(cve)
+    }
+
+    /// How the tree has the fix of `f`: the commit, where the history names one.
+    pub fn fixed_how(&self, f: &CveFacts) -> String {
+        let row = f.fixed_present.first().map(|&i| self.rows[i].short());
+        match row.or_else(|| f.fixed_deep.first().map(|s| git::short(s))) {
+            Some(by) => format!("fixed in the tree by {by}"),
+            None => "fixed: the code holds the fix, no commit names it".to_string(),
+        }
     }
 
     /// The upstream fixes in `f` that can matter to this build: those not known to touch only files
@@ -895,6 +1077,9 @@ impl Catalog {
                 marked += 1;
             }
         }
+        for row in &mut self.rows[self.base_index..] {
+            row.whole |= survey.tree.get(&row.sha).is_some_and(|h| h.whole);
+        }
         for sha in survey.equivalent.iter().chain(survey.carried_as.keys()) {
             self.tree_marks.entry(sha.clone()).or_insert(true);
         }
@@ -924,33 +1109,48 @@ impl Catalog {
     }
 
     /// CVEs introduced by commits in the tree (rows read or survey hits) and fixed by none there,
-    /// that this build compiles: `(cve, introducing sha, CVE on tree | CVE to revert)`, sorted by
-    /// CVE. A CVE whose upstream fixes all touch no compiled file is left out.
+    /// that this build compiles: `(cve, introducing sha, what it asks for)`, sorted by CVE. The state is
+    /// CVE to revert, to backport, on tree or kept. A CVE whose upstream fixes all touch no compiled file is left out.
+    ///
+    /// Code that came in whole (`Row::whole`) has no introducing commit to act on: such a CVE is
+    /// listed under its first upstream fix, and left out when no fix is in range.
     pub fn tree_cves_open(&self) -> Vec<(String, String, State)> {
         let mut out = Vec::new();
         for (cve, f) in self.cves() {
-            if !f.fixed_present.is_empty() || !f.fixed_deep.is_empty() {
+            if f.is_fixed() {
                 continue;
             }
-            let state = if f.fix_available.is_empty() {
-                State::CveToRevert
-            } else if self.compiled_fixes(f).is_empty() {
-                continue;
-            } else {
-                State::CveOnTree
-            };
             let intro = f
                 .introduced_present
                 .iter()
                 .filter(|&&i| !self.rows[i].irrelevant())
-                .map(|&i| self.rows[i].sha.clone())
-                .chain(f.introduced_deep.iter().cloned())
-                .next();
-            if let Some(sha) = intro {
-                out.push((cve.clone(), sha, state));
+                .map(|&i| (self.rows[i].sha.clone(), self.rows[i].whole))
+                .chain(
+                    f.introduced_deep
+                        .iter()
+                        .map(|s| (s.clone(), self.whole_in_history(s))),
+                );
+            let (whole, own): (Vec<_>, Vec<_>) = intro.partition(|(_, whole)| *whole);
+            if let Some((sha, _)) = own.into_iter().next() {
+                let rows = &f.introduced_present;
+                let idx = rows.iter().copied().find(|&i| self.rows[i].sha == sha);
+                if let Some(state) = self.open_state(f, &sha, idx) {
+                    out.push((cve.clone(), sha, state));
+                }
+            } else if let Some(&fix) = self.compiled_fixes(f).first().filter(|_| !whole.is_empty())
+            {
+                out.push((cve.clone(), self.rows[fix].sha.clone(), State::CveOnTree));
             }
         }
         out
+    }
+
+    /// Whether the survey found history commit `sha` to bring code in whole (`Row::whole`).
+    fn whole_in_history(&self, sha: &str) -> bool {
+        self.survey
+            .as_ref()
+            .and_then(|s| s.tree.get(sha))
+            .is_some_and(|h| h.whole)
     }
 
     /// Set the high-water mark by hand to upstream row `idx`, or clear it (`None`) to use the
@@ -1024,14 +1224,26 @@ impl Catalog {
 
     /// Commits related to row `idx` through the CVEs it fixes or introduces, most useful first:
     /// upstream fixes not in the tree, then fixes in the tree, then the introducing commits, then
-    /// other fixes of the same CVEs. Each commit appears once per reason.
+    /// other fixes of the same CVEs. Each commit appears once per reason. A commit that brings code
+    /// in whole (`Row::whole`) is related to nothing this way, and is not listed as an introducer.
     pub fn related(&self, idx: usize) -> Vec<Related> {
         let Some(r) = self.rows.get(idx) else {
             return Vec::new();
         };
         let mut groups: [Vec<(String, String)>; 4] = Default::default();
         let sha_of = |i: &usize| self.rows[*i].sha.clone();
-        for c in &r.cve_introduces {
+        let introducers = |f: &CveFacts| -> Vec<String> {
+            let rows = f
+                .introduced_present
+                .iter()
+                .filter(|&&i| !self.rows[i].whole);
+            let deep = f
+                .introduced_deep
+                .iter()
+                .filter(|s| !self.whole_in_history(s));
+            rows.map(sha_of).chain(deep.cloned()).collect()
+        };
+        for c in r.cve_introduces.iter().filter(|_| !r.whole) {
             let Some(f) = self.census.get(c) else {
                 continue;
             };
@@ -1046,8 +1258,7 @@ impl Catalog {
             for s in fixed {
                 groups[1].push((format!("fixes {c} in the tree"), s));
             }
-            let intro = f.introduced_present.iter().map(sha_of);
-            for s in intro.chain(f.introduced_deep.iter().cloned()) {
+            for s in introducers(f) {
                 groups[2].push((format!("also introduces {c}"), s));
             }
         }
@@ -1055,8 +1266,7 @@ impl Catalog {
             let Some(f) = self.census.get(c) else {
                 continue;
             };
-            let intro = f.introduced_present.iter().map(sha_of);
-            for s in intro.chain(f.introduced_deep.iter().cloned()) {
+            for s in introducers(f) {
                 groups[2].push((format!("introduced {c}"), s));
             }
             let present = f
@@ -1097,17 +1307,8 @@ impl Catalog {
             let mut worst: Option<State> = None;
             for c in &r.cve_introduces {
                 let st = match self.census.get(c) {
-                    Some(f) if !f.fixed_present.is_empty() || !f.fixed_deep.is_empty() => {
-                        Some(State::CvePatched)
-                    }
-                    Some(f) if !f.fix_available.is_empty() => {
-                        if self.compiled_fixes(f).is_empty() {
-                            None
-                        } else {
-                            Some(State::CveOnTree)
-                        }
-                    }
-                    _ => Some(State::CveToRevert),
+                    Some(f) => self.open_state(f, &r.sha, Some(idx)),
+                    None => Some(State::CveToRevert),
                 };
                 if let Some(st) = st {
                     worst = Some(worst.map_or(st, |w| w.min(st)));
@@ -1116,8 +1317,22 @@ impl Catalog {
             return worst.unwrap_or(State::Irrelevant);
         }
         if r.fixes_cve() {
-            if present {
+            let code = |held: bool| {
+                r.cve_fixes
+                    .iter()
+                    .all(|c| self.census.get(c).is_some_and(|f| f.code == Some(held)))
+            };
+            // The code has the last word: a fix can come in with a bulk commit that does not name it,
+            // and one in the history can be gone again.
+            if code(true) {
                 return State::CvePatched;
+            }
+            if present {
+                return if code(false) {
+                    State::Reverted
+                } else {
+                    State::CvePatched
+                };
             }
             // A fix for code the base never had changes nothing security-wise; it falls through to its
             // sweep state.
@@ -1127,11 +1342,10 @@ impl Catalog {
                 .all(|c| self.census.get(c).is_some_and(|f| f.in_base == Some(false)));
             // Every CVE it fixes is already fixed in the tree by another commit (a backport under
             // another sha): nothing left for it to close.
-            let closed = r.cve_fixes.iter().all(|c| {
-                self.census
-                    .get(c)
-                    .is_some_and(|f| !f.fixed_present.is_empty() || !f.fixed_deep.is_empty())
-            });
+            let closed = r
+                .cve_fixes
+                .iter()
+                .all(|c| self.census.get(c).is_some_and(CveFacts::is_fixed));
             if !moot && !closed {
                 return State::CveFix;
             }
@@ -1150,9 +1364,14 @@ impl Catalog {
             (_, Some(Status::Conflict)) => State::Conflict,
             (_, Some(Status::BuildBreaks | Status::BuildTimeout)) => State::Breaks,
             (_, Some(Status::Error)) => State::Error,
-            (_, Some(Status::Irrelevant)) => State::Irrelevant,
-            (_, None) => State::Unprocessed,
+            // Only one the compiled set says is relevant after all comes this far (`irrelevant`).
+            (_, Some(Status::Irrelevant) | None) => State::Unprocessed,
         }
+    }
+
+    /// The compiled set, when one is loaded.
+    pub fn compiled(&self) -> Option<&HashSet<String>> {
+        self.compiled.as_ref()
     }
 
     /// Whether a compiled set is loaded.
@@ -1272,7 +1491,6 @@ impl Catalog {
                 lines: BufReader::new(stdout),
             });
         }
-        let reader = self.history.as_mut().expect("history reader set above");
         let mut added = 0;
         // Bytes, not `String`: commit subjects in old history may carry non-UTF-8 bytes (commits
         // recorded without an encoding header, e.g. Latin-1). `read_line` rejects the whole read
@@ -1280,6 +1498,7 @@ impl Catalog {
         let mut buf: Vec<u8> = Vec::new();
         while added < want {
             buf.clear();
+            let reader = self.history.as_mut().expect("history reader set above");
             if reader.lines.read_until(b'\n', &mut buf)? == 0 {
                 self.history_done = true;
                 self.history = None;
@@ -1288,6 +1507,7 @@ impl Catalog {
             let line = String::from_utf8_lossy(&buf);
             if let Some(mut row) = parse_line(line.trim_end_matches('\n'), Side::History) {
                 row.in_tree = self.tree_marks.get(&row.sha).copied();
+                row.whole |= self.whole_in_history(&row.sha);
                 self.rows.push(row);
                 added += 1;
             }
@@ -1515,6 +1735,7 @@ mod tests {
             cve_fixes: Vec::new(),
             cve_introduces: Vec::new(),
             in_tree: None,
+            whole: false,
         };
         assert!(row("Revert \"bpf: x\"").is_revert());
         assert!(row("UPSTREAM: Revert \"bpf: x\"").is_revert());

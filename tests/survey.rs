@@ -182,7 +182,7 @@ fn a_second_survey_reads_the_cache_and_scans_only_new_history() {
     assert_eq!(s2.tree[&first].paths, vec!["a.c".to_string()]);
 
     let dir = repo.join(".git/benos-kernel-tool/survey");
-    let tips = std::fs::read_to_string(dir.join("provenance-tips-v2")).unwrap();
+    let tips = std::fs::read_to_string(dir.join("provenance-tips-v3")).unwrap();
     assert_eq!(
         tips.lines().collect::<Vec<_>>(),
         vec![first.as_str(), second.as_str()]

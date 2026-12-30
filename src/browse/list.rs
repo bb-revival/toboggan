@@ -52,6 +52,12 @@ impl App {
                 if r.introduces_cve() && !r.present() {
                     tags.push_str(" INTRO");
                 }
+                // The CVEs recorded against a commit that brings code in whole, as a count only.
+                match r.imported_cves() {
+                    0 => {}
+                    1 => tags.push_str(" 1 CVE"),
+                    n => tags.push_str(&format!(" {n} CVEs")),
+                }
                 if r.is_revert() {
                     tags.push_str(" REVERT");
                 }
@@ -155,7 +161,8 @@ impl App {
             None => "",
         };
         let title = format!(
-            " {}{}  {}/{}{more}  {side}base {}  upstream {}{} ",
+            " {}  {}{}  {}/{}{more}{}  {side}base {}  upstream {} ",
+            self.on_branch.title(),
             self.run_label,
             if filt.is_empty() {
                 String::new()
@@ -168,13 +175,13 @@ impl App {
                 self.cursor + 1
             },
             self.visible.len(),
-            crate::git::short(&self.cat.base),
-            self.cat.upstream_name,
             if self.marks.is_empty() {
                 String::new()
             } else {
                 format!("  marked {}", self.marks.len())
             },
+            crate::git::short(&self.cat.base),
+            self.cat.upstream_name,
         ) + &match &self.chain {
             Some((_, n)) if *n > 0 => format!("chain +{n} unmerged (M) "),
             _ => String::new(),
@@ -186,12 +193,21 @@ impl App {
         } else {
             Style::new().add_modifier(Modifier::BOLD)
         };
+        // A list on another branch than the one checked out is not to be overlooked.
+        let title_style = match self.on_branch.stand {
+            super::branch::Stand::Apart => Style::new().fg(Color::Yellow),
+            _ => border,
+        };
         let mut state = ListState::default();
         if !self.visible.is_empty() {
             state.select(Some(self.cursor - self.offset));
         }
         let list = List::new(items)
-            .block(Block::bordered().title(title).border_style(border))
+            .block(
+                Block::bordered()
+                    .title(Span::styled(title, title_style))
+                    .border_style(border),
+            )
             .highlight_style(cursor_style);
         frame.render_stateful_widget(list, area, &mut state);
     }

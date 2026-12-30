@@ -17,15 +17,16 @@
 //   c             only CVE-tagged commits          i  hide already-applied and irrelevant commits
 //   /             filter by text (sha or subject); an empty filter clears it
 //   @             jump to a date (YYYY-MM-DD)      x  clear every filter
-//   q, Esc        quit
+//   Esc           close the report, view or message; quits when nothing is open     q  quit
 // Keys, diff pane:
-//   j/k, J/K      scroll            Ctrl-u/d  half page     g/G  top/bottom    H/L  sideways
-//   h, Esc, Tab   back to the list  q  quit
+//   j/k, J/K      scroll            Ctrl-u/d  half page     g/G  top/bottom    h/l, H/L  sideways
+//   h, h          at the left edge: on to the list, the report kept until the cursor moves
+//   Esc           close the report, or back to the list      q  quit
 //
 // Everything except the terminal is testable: `App` consumes key events and reports whether to quit,
 // and the diff text is read on the spot when no worker is attached (the tests).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -46,14 +47,22 @@ use crate::catalog::{format_date, parse_date, Catalog, Filter, Row, Side, State,
 use crate::export;
 use crate::git::Direction;
 
+mod branch;
+mod fetch;
 mod footer;
 mod integrate;
 mod job;
+mod leave_out;
 mod list;
 mod marks;
 mod overview;
+mod refresh;
 mod related;
+mod releases;
 mod reports;
+mod restart;
+mod rounds;
+mod secure;
 mod sweep;
 
 pub use list::tree_glyph;
@@ -360,20 +369,37 @@ pub struct App {
     back_to_related: Option<usize>,
     /// The overview popup (`V`), when open.
     overview: Option<overview::OverviewView>,
+    /// The merged branches the overview offered to retire and the user declined.
+    held_declined: Vec<String>,
+    /// Where the loading animation is drawn (`busy.rs`): the foot of the list pane.
+    strip: Option<Rect>,
+    /// Since when the operator has been waiting for a background read (`awaiting`).
+    awaiting_since: Option<Instant>,
+    /// The check of staged picks against a moved base (`refresh.rs`).
+    refresh: refresh::Refresh,
+    /// The fetch of the upstream branch (`fetch.rs`).
+    fetch: fetch::Fetch,
     /// The starting point the overview counts carried commits from (`--base` / BKT_BASE when it
     /// names something other than HEAD).
     pub origin: Option<String>,
     /// The checked-out HEAD as last seen (`follow_head`): a list whose base is this commit follows
     /// the checked-out branch when it moves.
     seen_head: Option<String>,
+    /// The checked-out branch and how the list's base stands to it (`branch.rs`).
+    on_branch: branch::OnBranch,
     /// A commit to resolve by hand (`X`): the run loop suspends the screen for the editor.
     resolve_request: Option<String>,
+    /// The point releases above the work branch (`releases.rs`), and the one `y` asked to merge.
+    releases: releases::ReleaseView,
+    release_request: Option<releases::Request>,
     /// A report shown in the right pane in place of the patch (`o`), with its title.
     doc: Option<(String, DiffView)>,
     /// Build logs read so far, by commit sha, with the first error line.
     logs: HashMap<String, (DiffView, Option<usize>)>,
     vscroll: usize,
     hscroll: usize,
+    /// The last key was `h` with the right pane at its left edge: the next `h` goes to the list.
+    at_left_edge: bool,
     view_h: usize,
     input: Option<Input>,
     status: String,
@@ -385,6 +411,8 @@ pub struct App {
     inflight: HashSet<String>,
     /// Commits marked for patch export: upstream rows as picks, history rows as reverts.
     marks: HashMap<String, Direction>,
+    /// Commits `r` was pressed on: their revert is made even when it opens a CVE again.
+    may_reopen: HashSet<String>,
     /// Parent directory for exported patch series.
     pub patch_dir: PathBuf,
     /// Local vulns checkout; when set, exported messages name the CVEs involved.
@@ -392,9 +420,13 @@ pub struct App {
     /// Work asked for by a key, run by the event loop after the next draw so its notice shows while it
     /// works.
     pending: Option<Pending>,
+    /// The batches of the `I` under way (`rounds.rs`).
+    rounds: Option<rounds::Rounds>,
     /// Compiled-set file the sweep filters against and generates when missing (absolute). Loaded
     /// into the catalog once it exists.
     pub compiled_set: Option<PathBuf>,
+    /// The compiled-set file as last looked at, with its modification time.
+    compiled_read: Option<(PathBuf, Option<std::time::SystemTime>)>,
     /// The compiled set is the joined run's own `compiled.txt` (none was configured), so it
     /// follows the run when the browser joins another one.
     pub compiled_in_run: bool,
@@ -420,6 +452,10 @@ pub struct App {
     squish_names: Vec<String>,
     /// The squish picker's layer direction: right to left (the first branch wins a collision).
     squish_rtl: bool,
+    /// The squish picker was opened from the overview, which its squish returns to.
+    squish_from_overview: bool,
+    /// The branch whose commits the picker shows (`Enter` in the overview).
+    commits: Option<leave_out::BranchCommits>,
     /// The background read of upstream rows' changed paths; none when no read is running.
     relevance_scan: Option<Receiver<HashMap<String, Vec<String>>>>,
     /// The catalog state (see `Catalog::relevance_key`) the last read was started for.
@@ -474,6 +510,11 @@ pub struct App {
     confirm_quit_bg: bool,
     /// `I` waits for `y` / `n`: add the CVE fixes the worker secured to the marks first.
     confirm_secure_offer: bool,
+    /// `I` asked whether to move the list to the checked-out branch (`branch.rs`).
+    confirm_other_branch: bool,
+    /// Whether a stop was asked for (Esc, ^c) while an export holds the event loop, which then reads
+    /// no keys itself. Asked before each commit; `None` never stops.
+    pub stop_probe: Option<Box<dyn FnMut() -> bool>>,
     /// Mark changes `U` can undo, oldest first: each the commits it touched and their marks
     /// before it. Emptied when the base or the upstream branch changes.
     mark_undo: Vec<Vec<(String, Option<Direction>)>>,
@@ -494,15 +535,17 @@ pub struct App {
     sweep_unseen: bool,
     /// Whether a sweep left running by an earlier browser was looked for (`adopt_sweep`).
     adopt_checked: bool,
+    /// Until when a sweep that is not there is looked for again: it restarts itself beside a browser
+    /// that restarted, and is registered only once it has set up again.
+    adopt_until: Option<Instant>,
     /// The next integrate rebuilds remembered breaks instead of dropping them unbuilt
     /// (`BKT_RETRY_KNOWN` for that one child). Set by the sweep picker's "build breaks again"
     /// entry when it marks integrate breaks for a retest; cleared when an integrate starts.
     retry_known: bool,
     /// Free space on the disk holding the run directories, and when it was read.
     disk: Option<(Instant, String)>,
-    /// The secure report shown by `w`: while set, the list shows only its commits
-    /// (`Filter::only`) and the right pane shows the report with each commit's mark.
-    secure_view: Option<crate::secure::Report>,
+    /// The secure report shown by `w`: while set, the list shows the commits of the part shown.
+    secure_view: Option<secure::SecureView>,
     /// The related popup's commits (`h` at the list's left edge), in picker order.
     related: Vec<crate::catalog::Related>,
     /// Whether any `toboggan/*` branch exists, and when that was read (`has_side_branches`).
@@ -520,7 +563,7 @@ const SEARCH_HISTORY_MAX: usize = 100;
 enum PickerKind {
     /// Several states to show (multi-select).
     States,
-    /// The upstream branch (single choice, type to filter).
+    /// The upstream branch (single choice, `/` filters).
     Branch,
     /// What to sweep.
     Sweep,
@@ -528,8 +571,12 @@ enum PickerKind {
     Squish,
     /// Commits related to the selected one through its CVEs (`App::related`).
     Related,
-    /// Saved reports (`O`, `App::reports`; type to search their text).
+    /// Saved reports (`O`, `App::reports`; `/` searches their text).
     Reports,
+    /// The commits of one branch, to leave out of the stack or put back (`App::commits`).
+    Commits,
+    /// The point releases above the tree (single choice, `App::releases`).
+    Releases,
 }
 
 /// Longest gap between two Space presses that still counts as one held key (key repeat), so the
@@ -545,6 +592,9 @@ const SWEEP_RECORD: &str = "browser-sweep";
 /// ended without reporting.
 const DETACHED_QUIET: Duration = Duration::from_secs(30);
 
+/// How often the browser, while waiting for a key, looks whether it is to restart itself.
+const RESTART_LOOK: Duration = Duration::from_secs(1);
+
 /// Unprocessed commits swept against a new base as soon as work moves onto it (`keep_working`).
 const AUTO_SWEEP: usize = 100;
 
@@ -558,6 +608,8 @@ struct Picker {
     filtered: Vec<usize>,
     cursor: usize,
     query: String,
+    /// The search line takes the keys (`/`); off when a picker opens.
+    typing: bool,
     /// A title in place of the kind's own.
     title: Option<String>,
     /// Per item, lowercase text the query is also matched against (a report's body); empty when
@@ -566,6 +618,20 @@ struct Picker {
 }
 
 impl Picker {
+    /// For the title of a picker with a search line: the search, when there is one, and the keys.
+    /// `what` says what `/` does.
+    fn search_title(&self, what: &str) -> (String, String) {
+        if self.typing {
+            (format!(": {}_", self.query), "Esc ends the search".into())
+        } else {
+            let search = match self.query.as_str() {
+                "" => String::new(),
+                q => format!(": {q}"),
+            };
+            (search, format!("/ {what}, Esc close"))
+        }
+    }
+
     fn refilter(&mut self) {
         let q = self.query.to_lowercase();
         self.filtered = (0..self.items.len())
@@ -627,8 +693,12 @@ pub fn bar_line(
 /// Work a key asked for, run after the next draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
-    Export { independent: bool },
+    Export {
+        independent: bool,
+    },
     Integrate,
+    /// The next batch of an integrate under way (`rounds.rs`).
+    NextRound,
 }
 
 /// An integrate child process and what it has shown so far.
@@ -642,7 +712,7 @@ struct Job {
     /// What the job works on (the branch for integrate, the commit count for a sweep).
     label: String,
     tail: crate::progress::LogTail,
-    /// Lines the child printed, shared with the reader threads. Shown to the user; never parsed.
+    /// Lines the child printed. Shown to the user; never parsed.
     output: Arc<Mutex<Vec<String>>>,
     /// The child's event stream (`events.rs`), read from the pipe passed as its fd 3. Progress and
     /// the outcome come from here.
@@ -658,8 +728,8 @@ struct Job {
     current: Option<String>,
     /// A sweep's position: the `[i/n]` of the commit in progress.
     progress: Option<(usize, usize)>,
-    /// A config-change marker removed when the sweep finishes successfully.
-    marker: Option<PathBuf>,
+    /// The file the foreground job prints to, followed into `output`.
+    log: Option<Follow>,
     /// When the last stop was sent.
     stop_sent: Option<Instant>,
     /// What a sweep covers and whether it was a redo, for `r` (run it again) once it has ended.
@@ -673,12 +743,70 @@ struct Job {
     ok: bool,
     /// A merge's strict integrate (`M`, docs/verbs.md M2): merge the result once it builds.
     merge_after: bool,
+    /// Started from the overview (`V`): closing the job's view returns there.
+    from_overview: bool,
+    /// The marks an integrate exported as its batch, which a green end takes off the list.
+    batch: Vec<String>,
     /// The green integrate was kept working on (automatic): its view shows the report only.
     kept: bool,
     /// First line of the job's text output shown (j/k scroll it); `None` follows the end.
     scroll: Option<usize>,
     /// Rows the text output's box had at the last draw, for scrolling by pages and to its end.
-    text_rows: std::cell::Cell<usize>,
+    text_rows: std::cell::Cell<(usize, usize)>,
+}
+
+/// A text file another process appends to, read line by line as it grows.
+struct Follow {
+    path: PathBuf,
+    /// Bytes read so far.
+    offset: u64,
+    /// The last line read, while no newline has ended it.
+    partial: Vec<u8>,
+}
+
+impl Follow {
+    fn new(path: PathBuf) -> Follow {
+        Follow {
+            path,
+            offset: 0,
+            partial: Vec::new(),
+        }
+    }
+
+    /// The lines completed since the last call.
+    fn read(&mut self) -> Vec<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return Vec::new();
+        };
+        if f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() || buf.is_empty() {
+            return Vec::new();
+        }
+        self.offset += buf.len() as u64;
+        self.partial.extend(buf);
+        let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') else {
+            return Vec::new();
+        };
+        let rest = self.partial.split_off(end + 1);
+        let done = std::mem::replace(&mut self.partial, rest);
+        String::from_utf8_lossy(&done[..end])
+            .split('\n')
+            .map(String::from)
+            .collect()
+    }
+}
+
+/// How a job ended, from its `finished` event.
+struct End {
+    outcome: crate::events::Outcome,
+    reason: Option<String>,
+    summary: String,
+    /// The job kept its own report (`job::settle`).
+    archived: bool,
 }
 
 /// A child started detached from the browser (a background sweep, `start_sweep_with`): it
@@ -688,12 +816,9 @@ struct Detached {
     repo: PathBuf,
     /// The work tree the child registers (`active.rs`), which names its pid.
     worktree: PathBuf,
-    /// Its event file (`BKT_EVENTS=<path>`) and output file, with the offsets read so far.
-    events_path: PathBuf,
-    log_path: PathBuf,
-    offsets: (u64, u64),
-    /// Partial last lines not yet ended by a newline.
-    partial: (String, String),
+    /// Its event file (`BKT_EVENTS=<path>`) and output file.
+    events: Follow,
+    log: Follow,
     /// Whether `child` is only a launcher (`systemd-run`), whose exit says nothing of the job.
     launcher_only: bool,
     /// When either file last grew.
@@ -720,33 +845,11 @@ impl Detached {
         output: &Arc<Mutex<Vec<String>>>,
         events: &Arc<Mutex<Vec<crate::events::Event>>>,
     ) {
-        use std::io::{Read, Seek, SeekFrom};
-        let read_new = |path: &Path, off: &mut u64, partial: &mut String| -> Vec<String> {
-            let Ok(mut f) = std::fs::File::open(path) else {
-                return Vec::new();
-            };
-            if f.seek(SeekFrom::Start(*off)).is_err() {
-                return Vec::new();
-            }
-            let mut buf = Vec::new();
-            if f.read_to_end(&mut buf).is_err() || buf.is_empty() {
-                return Vec::new();
-            }
-            *off += buf.len() as u64;
-            partial.push_str(&String::from_utf8_lossy(&buf));
-            let mut lines: Vec<String> = partial.split('\n').map(String::from).collect();
-            *partial = lines.pop().unwrap_or_default();
-            lines
-        };
-        let (mut eo, mut lo) = self.offsets;
-        let (mut ep, mut lp) = std::mem::take(&mut self.partial);
-        let ev = read_new(&self.events_path, &mut eo, &mut ep);
-        let out = read_new(&self.log_path, &mut lo, &mut lp);
-        if (eo, lo) != self.offsets {
+        let ev = self.events.read();
+        let out = self.log.read();
+        if !ev.is_empty() || !out.is_empty() {
             self.grew = Instant::now();
         }
-        self.offsets = (eo, lo);
-        self.partial = (ep, lp);
         if !ev.is_empty() {
             let mut sink = lock(events);
             sink.extend(ev.iter().filter_map(|l| crate::events::parse(l)));
@@ -780,16 +883,18 @@ impl Job {
             reloaded: (Instant::now(), 0),
             current: None,
             progress: None,
-            marker: None,
+            log: None,
             stop_sent: None,
             scope: None,
             started: Instant::now(),
             heard: (Instant::now(), 0, None),
             ok: false,
             merge_after: false,
+            batch: Vec::new(),
             kept: false,
+            from_overview: false,
             scroll: None,
-            text_rows: std::cell::Cell::new(1),
+            text_rows: std::cell::Cell::new((1, 1)),
         }
     }
 
@@ -809,8 +914,9 @@ impl Job {
     /// follows new output again.
     fn scroll_key(&mut self, key: &KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let rows = self.text_rows.get().max(1);
-        let max = lock(&self.output).len().saturating_sub(rows);
+        let (rows, total) = self.text_rows.get();
+        let rows = rows.max(1);
+        let max = total.saturating_sub(rows);
         let cur = self.scroll.unwrap_or(max).min(max);
         let to = match key.code {
             KeyCode::Char('j') | KeyCode::Down => cur + 1,
@@ -840,15 +946,21 @@ impl Job {
         })
     }
 
-    /// The `finished` event: (outcome, reason, summary), once the child sent it.
-    fn finished_event(&self) -> Option<(crate::events::Outcome, Option<String>, String)> {
+    /// The `finished` event, once the child sent it.
+    fn finished_event(&self) -> Option<End> {
         lock(&self.events).iter().rev().find_map(|e| match e {
             crate::events::Event::Finished {
                 outcome,
                 reason,
                 summary,
+                archived,
                 ..
-            } => Some((*outcome, reason.clone(), summary.clone())),
+            } => Some(End {
+                outcome: *outcome,
+                reason: reason.clone(),
+                summary: summary.clone(),
+                archived: archived.is_some(),
+            }),
             _ => None,
         })
     }
@@ -903,6 +1015,9 @@ pub enum SweepScope {
     /// (reverts among them, which a sweep never builds) are marked in their recorded direction
     /// for the next integrate, which rebuilds them instead of recalling the remembered break.
     Breaks,
+    /// The picks staged on batches that have no verdict on this base (`refresh.rs`). Started by
+    /// the refresh, not offered in the picker.
+    Staged,
 }
 
 impl SweepScope {
@@ -952,23 +1067,26 @@ impl SweepScope {
             SweepScope::Unprocessed => "every unprocessed upstream commit",
             SweepScope::Redo => "redo all upstream, ignoring past verdicts",
             SweepScope::Pending => "unmerged toboggan/* branch picks, redo",
+            SweepScope::Staged => "staged picks without a verdict on this base",
         }
     }
 }
 
-/// The child's event stream, and its human output, as shared buffers filled by reader threads.
-type Streams = (
-    std::process::Child,
-    Arc<Mutex<Vec<String>>>,
-    Arc<Mutex<Vec<crate::events::Event>>>,
-);
+/// The child, and its event stream as a shared buffer filled by a reader thread.
+type Streams = (std::process::Child, Arc<Mutex<Vec<crate::events::Event>>>);
 
-/// Start `cmd` in its own process group with stdout and stderr collected line by line, and a pipe
-/// passed as its fd 3 with `BKT_EVENTS=fd:3`, so the child reports progress and its outcome as
-/// events (`events.rs`) instead of the browser reading them out of its text. A stop is sent to the
-/// child alone, which forwards it to its build.
-fn spawn_child(mut cmd: Command) -> Result<Streams> {
+/// Start `cmd` in its own process group with stdout and stderr written to `log` (started afresh;
+/// the child keeps it as its report, see `job.rs`), and a pipe passed as its fd 3 with
+/// `BKT_EVENTS=fd:3`, so the child reports progress and its outcome as events (`events.rs`) instead
+/// of the browser reading them out of its text. A stop is sent to the child alone, which forwards
+/// it to its build.
+fn spawn_child(mut cmd: Command, log: &Path) -> Result<Streams> {
     use std::os::fd::FromRawFd;
+    std::fs::write(log, "").with_context(|| format!("writing {}", log.display()))?;
+    // Appending: both streams share the file.
+    let out = std::fs::OpenOptions::new().append(true).open(log)?;
+    let err = out.try_clone()?;
+    cmd.env(crate::config::key::JOB_LOG, log);
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -986,43 +1104,16 @@ fn spawn_child(mut cmd: Command) -> Result<Streams> {
             Ok(())
         });
     }
-    let spawned = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let spawned = cmd.stdin(Stdio::null()).stdout(out).stderr(err).spawn();
     // The parent keeps only the read end; the child's copy is the writer.
     unsafe { libc::close(write_fd) };
-    let mut child = match spawned {
+    let child = match spawned {
         Ok(c) => c,
         Err(e) => {
             unsafe { libc::close(read_fd) };
             return Err(e.into());
         }
     };
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let pipes: Vec<Box<dyn std::io::Read + Send>> = [
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    for pipe in pipes {
-        let out = Arc::clone(&output);
-        thread::spawn(move || {
-            use std::io::BufRead;
-            for line in std::io::BufReader::new(pipe).lines().map_while(|l| l.ok()) {
-                lock(&out).push(line);
-            }
-        });
-    }
     let events = Arc::new(Mutex::new(Vec::new()));
     {
         let ev = Arc::clone(&events);
@@ -1036,7 +1127,7 @@ fn spawn_child(mut cmd: Command) -> Result<Streams> {
             }
         });
     }
-    Ok((child, output, events))
+    Ok((child, events))
 }
 
 /// Start `cmd_args` (a `toboggan` command line) detached from the browser for the run in
@@ -1058,20 +1149,24 @@ fn spawn_detached_child(
         .map(|d| d.as_millis())
         .unwrap_or_default();
     let unit = format!("toboggan-sweep-{stamp}");
-    let env = [(
-        crate::config::key::EVENTS,
-        events_path.to_string_lossy().into_owned(),
-    )];
+    let env = [
+        (
+            crate::config::key::EVENTS,
+            events_path.to_string_lossy().into_owned(),
+        ),
+        (
+            crate::config::key::JOB_LOG,
+            log_path.to_string_lossy().into_owned(),
+        ),
+    ];
     let (child, unit) = crate::secure::spawn_detached_as(exe, cmd_args, &log_path, &unit, &env)?;
     Ok((
         Some(child),
         Detached {
             repo: repo.to_path_buf(),
             worktree: worktree.to_path_buf(),
-            events_path,
-            log_path,
-            offsets: (0, 0),
-            partial: (String::new(), String::new()),
+            events: Follow::new(events_path),
+            log: Follow::new(log_path),
             launcher_only: unit.is_some(),
             grew: Instant::now(),
         },
@@ -1096,7 +1191,13 @@ impl App {
             doc: None,
             stack: HashMap::new(),
             seen_head: None,
+            on_branch: branch::OnBranch::default(),
             overview: None,
+            held_declined: Vec::new(),
+            strip: None,
+            awaiting_since: None,
+            refresh: refresh::Refresh::default(),
+            fetch: fetch::Fetch::default(),
             origin: None,
             rel: None,
             back_to_related: None,
@@ -1104,9 +1205,12 @@ impl App {
             reports: Vec::new(),
             back_to_reports: None,
             resolve_request: None,
+            releases: releases::ReleaseView::default(),
+            release_request: None,
             logs: HashMap::new(),
             vscroll: 0,
             hscroll: 0,
+            at_left_edge: false,
             view_h: 20,
             input: None,
             status: String::new(),
@@ -1116,10 +1220,13 @@ impl App {
             worker: None,
             inflight: HashSet::new(),
             marks: HashMap::new(),
+            may_reopen: HashSet::new(),
             patch_dir: PathBuf::from(crate::config::default::PATCH_DIR),
             vulns_dir: None,
             pending: None,
+            rounds: None,
             compiled_set: None,
+            compiled_read: None,
             compiled_in_run: false,
             build_cmd: None,
             build_dir: None,
@@ -1132,6 +1239,8 @@ impl App {
             confirm_sweep: None,
             squish_names: Vec::new(),
             squish_rtl: false,
+            squish_from_overview: false,
+            commits: None,
             relevance_scan: None,
             relevance_for: None,
             search_history: Vec::new(),
@@ -1156,6 +1265,8 @@ impl App {
             bg_paused: false,
             confirm_quit_bg: false,
             confirm_secure_offer: false,
+            confirm_other_branch: false,
+            stop_probe: None,
             mark_undo: Vec::new(),
             space_run: None,
             mark_step: 1,
@@ -1164,6 +1275,7 @@ impl App {
             sweep_view: false,
             sweep_unseen: false,
             adopt_checked: false,
+            adopt_until: None,
             retry_known: false,
             disk: None,
             secure_view: None,
@@ -1184,7 +1296,8 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        app.seen_head = crate::git::head(&app.cat.repo).ok();
+        app.seen_head = crate::work::head(&app.cat.repo).ok();
+        app.look_at_branch();
         app.load_stack();
         app.load_marker();
         app.refilter(None);
@@ -1252,6 +1365,12 @@ impl App {
     /// The catalog the browser shows.
     pub fn catalog(&self) -> &Catalog {
         &self.cat
+    }
+
+    /// The commits the list shows, top to bottom.
+    pub fn visible_shas(&self) -> Vec<String> {
+        let sha = |&i: &usize| self.cat.rows[i].sha.clone();
+        self.visible.iter().map(sha).collect()
     }
 
     /// The selected row, if any.
@@ -1521,11 +1640,25 @@ impl App {
         }
     }
 
-    /// Apply one key press.
+    /// Apply one key press. A report kept beside the list closes once the key has moved the cursor
+    /// to another commit; the secure report stays, since the list holds its commits.
     pub fn handle_key(&mut self, key: KeyEvent) -> Outcome {
         if key.kind != KeyEventKind::Press {
             return Outcome::Continue;
         }
+        let before = self.current().map(|r| r.sha.clone());
+        let out = self.dispatch_key(key);
+        if self.doc.is_some()
+            && self.secure_view.is_none()
+            && self.current().map(|r| &r.sha) != before.as_ref()
+        {
+            self.drop_report();
+        }
+        out
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent) -> Outcome {
+        let at_left_edge = std::mem::take(&mut self.at_left_edge);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return Outcome::Quit;
@@ -1590,6 +1723,10 @@ impl App {
                 }
             }
         }
+        if self.confirm_other_branch {
+            self.answer_other_branch(key.code == KeyCode::Char('y'));
+            return Outcome::Continue;
+        }
         if self.confirm_secure_offer {
             self.confirm_secure_offer = false;
             if key.code == KeyCode::Char('y') {
@@ -1606,7 +1743,10 @@ impl App {
             }
             self.pending = Some(Pending::Integrate);
             self.say(
-                format!("exporting {} commit(s) for integrate...", self.marks.len()),
+                format!(
+                    "exporting {} commit(s) for integrate...  'Esc' stops",
+                    self.marks.len()
+                ),
                 false,
             );
             return Outcome::Continue;
@@ -1666,13 +1806,8 @@ impl App {
         }
         match self.focus {
             Focus::List => match key.code {
-                KeyCode::Esc if self.secure_view.is_some() => self.close_doc(),
-                // With a report beside the list that was opened from a picker (`h` related, `O`
-                // reports), `h` goes back to that picker; otherwise it opens the related popup.
-                KeyCode::Char('h') | KeyCode::Left
-                    if self.doc.is_some()
-                        && (self.back_to_related.is_some() || self.back_to_reports.is_some()) =>
-                {
+                // Esc closes the report beside the list, back to the picker it was opened from.
+                KeyCode::Esc if self.secure_view.is_some() || self.doc.is_some() => {
                     self.close_doc()
                 }
                 KeyCode::Char('h') | KeyCode::Left => self.open_related_picker(),
@@ -1689,8 +1824,8 @@ impl App {
                         let what = running.join(" and ");
                         self.say(
                             format!(
-                                "{what} running: y quits and keeps it running in the background \
-                                 (toboggan shows it again), n stops it and quits, Esc stays"
+                                "{what} running: 'y' quits and keeps it running in the background \
+                                 (toboggan shows it again), 'n' stops it and quits, 'Esc' stays"
                             ),
                             false,
                         );
@@ -1769,7 +1904,7 @@ impl App {
                         self.resolve_request = self.current().map(|r| r.sha.clone());
                     } else {
                         self.say(
-                            "X resolves a conflicting commit; this row has no conflict",
+                            "'X' resolves a conflicting commit; this row has no conflict",
                             true,
                         );
                     }
@@ -1794,7 +1929,7 @@ impl App {
                         let r = &self.cat.rows[i];
                         self.say(
                             format!(
-                                "last processed: {} {}  ({above} unprocessed above; S sweeps from \
+                                "last processed: {} {}  ({above} unprocessed above; 'S' sweeps from \
                                  the cursor down){}",
                                 crate::git::short(&r.sha),
                                 r.subject,
@@ -1810,6 +1945,8 @@ impl App {
                 },
                 KeyCode::Char('n') => self.jump_skipped(1),
                 KeyCode::Char('N') => self.jump_skipped(-1),
+                // The secure report has parts of its own to step through.
+                KeyCode::Char('s') if self.secure_view.is_some() => self.next_secure_part(),
                 KeyCode::Char('s') => {
                     self.filter.status = self.filter.status.next();
                     let keep = self.current_index();
@@ -1867,7 +2004,7 @@ impl App {
                 KeyCode::Char('U') => self.undo_marks(),
                 KeyCode::Char('P') | KeyCode::Char('E') => {
                     if self.marks.is_empty() {
-                        self.say("nothing marked: Space marks a pick, r a revert", true);
+                        self.say("nothing marked: 'Space' marks a pick, 'r' a revert", true);
                     } else {
                         let independent = key.code == KeyCode::Char('E');
                         self.pending = Some(Pending::Export { independent });
@@ -1878,6 +2015,9 @@ impl App {
                     }
                 }
                 KeyCode::Char('B') => self.open_squish_picker(),
+                KeyCode::Char('I') if self.secure_view.is_some() && self.marks.is_empty() => {
+                    self.include_secure(integrate::Combine::Integrate);
+                }
                 KeyCode::Char('I') => self.request_integrate(),
                 _ => {}
             },
@@ -1886,9 +2026,9 @@ impl App {
                 match key.code {
                     KeyCode::Char('q') => return Outcome::Quit,
                     // The secure report stays open beside the list it filters; `w` closes it.
-                    // `h` (and Left) only hand the focus back to the list; the report stays
-                    // open, and the next `h` acts from the list. Esc closes the report.
-                    KeyCode::Char('h') | KeyCode::Left => self.focus = Focus::List,
+                    // `h` (and Left) scroll, then go on to the list with the report left open.
+                    // Esc closes the report.
+                    KeyCode::Char('h') | KeyCode::Left => self.pane_left(at_left_edge),
                     KeyCode::Esc => {
                         if self.secure_view.is_none() && self.doc.is_some() {
                             self.close_doc();
@@ -1914,7 +2054,7 @@ impl App {
                     KeyCode::PageUp => self.vscroll = self.vscroll.saturating_sub(self.view_h),
                     KeyCode::Char('g') | KeyCode::Home => self.vscroll = 0,
                     KeyCode::Char('G') | KeyCode::End => self.vscroll = max_v,
-                    KeyCode::Char('L') | KeyCode::Right => self.hscroll += H_STEP,
+                    KeyCode::Char('l' | 'L') | KeyCode::Right => self.hscroll += H_STEP,
                     KeyCode::Char('H') => self.hscroll = self.hscroll.saturating_sub(H_STEP),
                     KeyCode::Char('v') => self.toggle_log(),
                     _ => {}
@@ -1935,6 +2075,12 @@ impl App {
                 }
                 return;
             }
+            Some(Pending::NextRound) => {
+                if let Err(e) = self.next_round() {
+                    self.say(format!("the next batch failed to start: {e:#}"), true);
+                }
+                return;
+            }
             Some(Pending::Export { independent }) => independent,
         };
         match self.export(independent) {
@@ -1950,12 +2096,18 @@ impl App {
                 }
                 self.say(msg, e.conflicts() > 0);
             }
+            Err(e) if e.is::<export::Stopped>() => {
+                self.say("export stopped: nothing was written, the marks stay", false)
+            }
             Err(e) => self.say(format!("export failed: {e:#}"), true),
         }
     }
 
-    /// The marks to carry, oldest upstream commit first, at most `limit` of them.
-    fn marks_in_order(&self, limit: Option<usize>) -> Vec<(String, Direction)> {
+    /// The marks to carry, from the base outwards: reverts newest first, so a commit built on another
+    /// is reverted before it, then picks oldest first. The order `export` stacks them in, so a batch
+    /// taken from the front holds nothing that needs a mark after it.
+    fn marks_in_order(&self) -> Vec<(String, Direction)> {
+        let (repo, base) = (&self.cat.repo, &self.cat.base);
         let pos: HashMap<&str, usize> = self
             .cat
             .rows
@@ -1963,22 +2115,53 @@ impl App {
             .enumerate()
             .map(|(i, r)| (r.sha.as_str(), i))
             .collect();
+        // Rows run newest first, so the oldest commit has the highest index.
+        let at = |sha: &str| pos.get(sha).copied();
         let mut v: Vec<(String, Direction)> =
             self.marks.iter().map(|(s, d)| (s.clone(), *d)).collect();
-        // Rows run newest first, so the oldest commit has the highest index.
-        v.sort_by_key(|(s, _)| std::cmp::Reverse(pos.get(s.as_str()).copied().unwrap_or(0)));
-        if let Some(n) = limit {
-            v.truncate(n);
+        v.sort_by_cached_key(|(s, d)| match d {
+            Direction::Revert => {
+                // An upstream commit the tree carries under another sha stands where its copy does.
+                let place = match at(s) {
+                    Some(i) if i < self.cat.base_index => {
+                        crate::survey::tree_copy(repo, base, s).map_or(Some(i), |copy| at(&copy))
+                    }
+                    other => other,
+                };
+                (0, place.unwrap_or(usize::MAX))
+            }
+            Direction::Pick => (1, usize::MAX - at(s).unwrap_or(0)),
+        });
+        // A commit deeper than the history read so far has no row to be placed by (a CVE introducer
+        // the survey found): the reverts are then ordered by the history itself.
+        let n = v.iter().filter(|(_, d)| *d == Direction::Revert).count();
+        let unplaced = |s: &str| match at(s) {
+            None => true,
+            Some(i) if i < self.cat.base_index => {
+                crate::survey::tree_copy(repo, base, s).is_some_and(|copy| at(&copy).is_none())
+            }
+            Some(_) => false,
+        };
+        if v[..n].iter().any(|(s, _)| unplaced(s)) {
+            let shas: Vec<String> = v[..n].iter().map(|(s, _)| s.clone()).collect();
+            if let Ok(order) = export::order_reverts(repo, base, &shas) {
+                for (slot, sha) in v[..n].iter_mut().zip(order) {
+                    slot.0 = sha;
+                }
+            }
         }
         v
     }
 
     fn export(&mut self, independent: bool) -> Result<export::Export> {
-        self.export_marks(independent, None)
+        self.export_marks(independent, self.marks_in_order())
     }
 
-    fn export_marks(&mut self, independent: bool, limit: Option<usize>) -> Result<export::Export> {
-        let chosen = self.marks_in_order(limit);
+    fn export_marks(
+        &mut self,
+        independent: bool,
+        chosen: Vec<(String, Direction)>,
+    ) -> Result<export::Export> {
         let cves = match &self.vulns_dir {
             Some(d) => Some(crate::annotate::CveIndex::build(d)?),
             None => None,
@@ -2007,7 +2190,12 @@ impl App {
                 }
             })
             .collect();
-        let out_dir = export::stamped_dir(&self.patch_dir);
+        // Stamped to the second; the batches of one `I` can follow faster.
+        let mut out_dir = export::stamped_dir(&self.patch_dir);
+        while out_dir.exists() {
+            thread::sleep(Duration::from_millis(100));
+            out_dir = export::stamped_dir(&self.patch_dir);
+        }
         let branch = (!independent).then(|| export::default_branch(&out_dir));
         let cfg = export::Config {
             repo: self.cat.repo.clone(),
@@ -2016,14 +2204,18 @@ impl App {
             out_dir,
             independent,
             cves,
+            may_reopen: self.may_reopen.clone(),
             branch,
         };
-        export::run(&cfg)
+        let Some(stop) = self.stop_probe.as_mut() else {
+            return export::run(&cfg);
+        };
+        export::run_until(&cfg, stop.as_mut())
     }
 
     /// The refs state the unmerged-picks list depends on: HEAD and every toboggan/* tip.
     fn pending_key(&self) -> String {
-        let head = crate::git::resolve(&self.cat.repo, "HEAD").unwrap_or_default();
+        let head = crate::work::head(&self.cat.repo).unwrap_or_default();
         let tips = crate::git::git_out(
             &self.cat.repo,
             &[
@@ -2049,7 +2241,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let repo = self.cat.repo.clone();
         std::thread::spawn(move || {
-            let picks: HashSet<String> = crate::git::head(&repo)
+            let picks: HashSet<String> = crate::work::head(&repo)
                 .and_then(|head| crate::pending::scan(&repo, &head, &[]))
                 .map(|p| p.picks().map(String::from).collect())
                 .unwrap_or_default();
@@ -2153,14 +2345,17 @@ impl App {
     }
 
     /// Load the compiled set into the catalog once its file exists (a sweep generates it after its
-    /// baseline). Returns whether a set was loaded.
+    /// baseline), and again when it changed. Returns whether a set was loaded.
     fn load_compiled_if_ready(&mut self) -> bool {
-        if self.cat.has_compiled() {
-            return false;
-        }
         let Some(path) = self.compiled_set.as_deref() else {
             return false;
         };
+        // A loaded set is read again when a sweep has added to its file since.
+        let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let before = self.compiled_read.replace((path.to_path_buf(), written));
+        if self.cat.has_compiled() && before.is_none_or(|b| b == (path.to_path_buf(), written)) {
+            return false;
+        }
         if !crate::candidates::compiled_set_present(path) {
             return false;
         }
@@ -2237,6 +2432,11 @@ impl App {
         &self.status
     }
 
+    /// Whether the bottom bar shows its text as an error, in red.
+    pub fn status_is_error(&self) -> bool {
+        self.status_is_error
+    }
+
     /// Read the chain branch's state against the checked-out branch.
     pub fn load_chain(&mut self) {
         self.chain = crate::merge::chain_pending(&self.cat.repo).ok().flatten();
@@ -2277,42 +2477,57 @@ impl App {
     /// was the old HEAD, the base moves to the new HEAD, so a merge (`M`, then Esc rather than `K`),
     /// a commit or a reset made outside the browser shows in the tree column at once. A list opened
     /// on another base (`--base`), or moved to a branch that is not checked out (`K` on an unmerged
-    /// result), stays where it is. Nothing moves while a job runs or its view is open. Marks whose
+    /// result), stays where it is, unless it is on the integrated chain and a reset left that
+    /// chain behind. The staged picks are then checked against the new base (`refresh.rs`). Nothing moves while a job runs or its view is open. Marks whose
     /// direction no longer fits the commit (a pick now in the tree) are dropped; the rest are kept.
     /// The run loop calls this after every key.
     pub fn follow_head(&mut self) {
         if self.job.is_some() {
             return;
         }
-        let Ok(head) = crate::git::head(&self.cat.repo) else {
+        self.follow_checkout();
+        self.look_at_branch();
+    }
+
+    fn follow_checkout(&mut self) {
+        let Ok(head) = crate::work::head(&self.cat.repo) else {
             return;
         };
         let Some(seen) = self.seen_head.replace(head.clone()) else {
             return;
         };
-        if seen == head || seen != self.cat.base {
+        if seen == head {
             return;
         }
+        let repo = &self.cat.repo;
+        let base_of =
+            |sha: &str| crate::work::base_of(repo, sha).unwrap_or_else(|_| sha.to_string());
+        if base_of(&seen) != self.cat.base && self.chain_left_behind().is_none() {
+            return;
+        }
+        // A merge does not become the base: the newest commit it brought in does. When the list
+        // works there already, or on an integrated chain ahead of it (a merge taken back), there
+        // is nothing to follow.
+        let head = base_of(&head);
+        let ahead = crate::git::is_ancestor(repo, &head, &self.cat.base).unwrap_or(false)
+            && crate::git::ref_value(repo, &crate::gate::ns::full(crate::gate::ns::CHAIN))
+                .ok()
+                .flatten()
+                .is_some_and(|c| c == self.cat.base);
+        if head == self.cat.base || ahead {
+            return;
+        }
+        let old = self.cat.base.clone();
         let was = self.current().map(|r| r.sha.clone());
         match self.move_base(&head) {
             Ok(name) => {
                 self.after_base_moved(was);
-                let rows: HashMap<&str, bool> = self
-                    .cat
-                    .rows
-                    .iter()
-                    .map(|r| (r.sha.as_str(), r.present()))
-                    .collect();
-                let before = self.marks.len();
-                self.marks.retain(|sha, dir| match rows.get(sha.as_str()) {
-                    Some(&present) => present == (*dir == Direction::Revert),
-                    None => false,
-                });
-                let dropped = before - self.marks.len();
-                self.after_mark_change();
+                self.base_moved_from(old.clone());
+                let onward = crate::git::is_ancestor(&self.cat.repo, &old, &head).unwrap_or(false);
+                let dropped = self.drop_settled_marks(&[], onward);
                 self.say(
                     format!(
-                        "the checked-out branch moved to {}: the list follows it (run {name}){}",
+                        "the checked-out branch moved: the base is now {}, its newest commit (run {name}){}",
                         crate::git::short(&head),
                         if dropped > 0 {
                             format!("; {dropped} mark(s) no longer apply and were cleared")
@@ -2696,7 +2911,7 @@ impl App {
             Some(i) => self.land_on(i, msg),
             None => {
                 self.tree_seek = Some((sha, msg, self.cat.rows.len()));
-                self.say("reading history down to it (Esc stops)", false);
+                self.say("reading history down to it ('Esc' stops)", false);
             }
         }
     }
@@ -2748,7 +2963,7 @@ impl App {
         } else {
             self.say(
                 format!(
-                    "reading history down to {} … {} commits read (Esc stops)",
+                    "reading history down to {} … {} commits read ('Esc' stops)",
                     crate::git::short(&sha),
                     self.cat.rows.len() - start
                 ),
@@ -2786,6 +3001,7 @@ impl App {
     /// as a conflict with its files. Commits found already applied are unmarked. Returns how many
     /// were found already applied.
     fn record_export(&mut self, e: &export::Export, independent: bool) -> usize {
+        self.cat.reload_refused();
         let verdicts = export::base_verdicts(e, independent);
         if verdicts.is_empty() {
             return 0;
@@ -2848,7 +3064,7 @@ impl App {
             || self
                 .bg_follow
                 .as_deref()
-                .and_then(|f| crate::git::resolve(&self.cat.repo, f).ok())
+                .and_then(|f| crate::work::resolve_base(&self.cat.repo, f).ok())
                 .is_some_and(|now| now == base)
     }
 
@@ -2922,65 +3138,6 @@ impl App {
         text
     }
 
-    /// `w`: the secure worker's report, or close what the right pane shows. With the worker's
-    /// `report.json` the list shows only the report's commits, to be marked there, and the report
-    /// shows each commit's mark; an older worker's `report.txt` alone is shown as text.
-    fn toggle_secure_report(&mut self) {
-        if self.secure_view.is_some() || self.doc.is_some() {
-            self.close_doc();
-            return;
-        }
-        if let Some(r) = crate::secure::load_report(&self.cat.repo) {
-            let keep = self.current_index();
-            self.filter.only = Some(r.shas());
-            self.secure_view = Some(r);
-            self.refilter(keep);
-            self.center();
-            self.after_mark_change();
-            self.vscroll = 0;
-            self.hscroll = 0;
-            self.focus = Focus::List;
-            self.say(
-                "secure report: the list holds its commits; Space marks, I integrates, l scrolls \
-                 the report, w closes",
-                false,
-            );
-            return;
-        }
-        let Ok(path) = crate::secure::dir(&self.cat.repo).map(|d| d.join("report.txt")) else {
-            return;
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            self.say(
-                "no secure report yet: W starts the background worker (or toboggan -d)",
-                false,
-            );
-            return;
-        };
-        let (view, _) = style_log(&text);
-        self.doc = Some((format!(" secure  {}  (w closes) ", path.display()), view));
-        self.vscroll = 0;
-        self.hscroll = 0;
-        self.focus = Focus::Diff;
-    }
-
-    /// The commits the secure worker has secured for this base that are not marked yet.
-    fn secure_offer(&self) -> Vec<(String, Direction)> {
-        let Some(p) = crate::secure::load(&self.cat.repo, &self.cat.base) else {
-            return Vec::new();
-        };
-        p.secured()
-            .filter(|i| !self.marks.contains_key(&i.sha))
-            .map(|i| {
-                let d = match i.way {
-                    crate::secure::Way::Pick => Direction::Pick,
-                    crate::secure::Way::Revert => Direction::Revert,
-                };
-                (i.sha.clone(), d)
-            })
-            .collect()
-    }
-
     /// Collect finished diffs from the worker and the results of background reads.
     pub fn pump(&mut self) {
         if !self.adopt_checked {
@@ -2989,9 +3146,13 @@ impl App {
         }
         self.pump_relevance();
         self.pump_survey();
+        self.pump_releases();
         self.pump_pending();
         self.pump_tree_seek();
         self.pump_worker_results();
+        self.pump_secure_rows();
+        self.pump_refresh();
+        self.pump_fetch();
         self.pump_background();
         let Some(w) = &self.worker else { return };
         let mut got = Vec::new();
@@ -3016,7 +3177,7 @@ impl App {
         let left_w = (area.width * 11 / 20)
             .clamp(40, 110)
             .min(area.width.saturating_sub(20));
-        let bar_h = self.bar_height(area.width);
+        let bar_h = self.bar_height(area.width, area.height);
         let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(bar_h)]).split(area);
         let cols =
             Layout::horizontal([Constraint::Length(left_w), Constraint::Min(1)]).split(rows[0]);
@@ -3033,6 +3194,23 @@ impl App {
                 height: 1,
             };
             self.render_skipped(frame, over, tree_open);
+        }
+        let c = cols[0];
+        self.strip = (c.height >= 3 && c.width > 2).then(|| Rect {
+            x: c.x + 1,
+            y: c.y + c.height - 1,
+            width: c.width - 2,
+            height: 1,
+        });
+        if !self.awaiting() {
+            self.awaiting_since = None;
+        } else {
+            let since = *self.awaiting_since.get_or_insert_with(Instant::now);
+            if let (Some(area), Some(e)) =
+                (self.strip, since.elapsed().checked_sub(crate::busy::GRACE))
+            {
+                crate::busy::paint_strip(frame.buffer_mut(), area, e);
+            }
         }
         if let Some(job) = self.shown_job() {
             self.render_job(job, frame, cols[1]);
@@ -3065,7 +3243,8 @@ impl App {
             self.render_legend(frame, area);
         }
         if self.overview.is_some() {
-            self.render_overview(frame, area);
+            // Above the bottom bar, where the overview's questions and messages show.
+            self.render_overview(frame, rows[0]);
         }
         if self.picker.is_some() {
             self.render_picker(frame, area);
@@ -3073,6 +3252,25 @@ impl App {
         if self.welcome.is_some() {
             self.render_welcome(frame, area);
         }
+    }
+
+    /// Whether something the operator asked for is still being read in the background: the change
+    /// of the selected commit, a `t`/`T` jump, the count of an open sweep picker, or the staged
+    /// picks (`r` in the overview). The list shows the loading animation meanwhile.
+    fn awaiting(&self) -> bool {
+        let change = self.doc.is_none()
+            && !self.log_shown()
+            && self
+                .current()
+                .is_some_and(|r| self.inflight.contains(&r.sha));
+        change
+            || self.tree_seek.is_some()
+            || self.refresh_reading()
+            || self.pending_scan.is_some()
+                && self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|p| p.kind == PickerKind::Sweep)
     }
 
     /// The file that records the first-run screen was answered: `<git-common-dir>/benos-kernel-tool/
@@ -3132,7 +3330,7 @@ impl App {
             KeyCode::Esc => {
                 self.welcome_done();
                 self.say(
-                    "first scan left for later: S sweeps, W starts the worker",
+                    "first scan left for later: 'S' sweeps, 'W' starts the worker",
                     false,
                 );
             }
@@ -3172,7 +3370,7 @@ impl App {
                 _ => {
                     self.welcome_done();
                     self.say(
-                        "first scan left for later: S sweeps, W starts the worker",
+                        "first scan left for later: 'S' sweeps, 'W' starts the worker",
                         false,
                     );
                 }
@@ -3190,7 +3388,7 @@ impl App {
         let opts = [
             format!("Run it in the background on  < {cores} >  of {all} cores (recommended)"),
             "Run it here now (S: pick what to sweep; the browser shows the build)".to_string(),
-            "Later (S sweeps, W starts the background worker)".to_string(),
+            "Later ('S' sweeps, 'W' starts the background worker)".to_string(),
         ];
         let mut lines = vec![
             Line::from(Span::styled(
@@ -3272,6 +3470,7 @@ impl App {
             checked,
             cursor: 0,
             query: String::new(),
+            typing: false,
             title: None,
         });
     }
@@ -3300,19 +3499,56 @@ impl App {
             items,
             cursor: 0,
             query: String::new(),
+            typing: false,
             title: None,
         });
     }
 
     fn picker_key(&mut self, key: KeyEvent) -> Outcome {
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.kind == PickerKind::Commits)
+        {
+            return self.commits_key(key);
+        }
         let sweep_running = self.sweep_running();
         let Some(p) = self.picker.as_mut() else {
             return Outcome::Continue;
         };
         let last = p.filtered.len().saturating_sub(1);
         let page = 10;
+        if p.typing {
+            match key.code {
+                // Esc leaves the search, and only then the picker.
+                KeyCode::Esc => {
+                    p.typing = false;
+                    p.query.clear();
+                    p.refilter();
+                    return Outcome::Continue;
+                }
+                KeyCode::Backspace => {
+                    p.query.pop();
+                    p.refilter();
+                    return Outcome::Continue;
+                }
+                KeyCode::Char(c) => {
+                    p.query.push(c);
+                    p.refilter();
+                    return Outcome::Continue;
+                }
+                _ => {}
+            }
+        }
         match (p.kind, key.code) {
             (_, KeyCode::Esc) => self.picker = None,
+            (PickerKind::Reports | PickerKind::Branch, KeyCode::Char('/')) => p.typing = true,
+            (PickerKind::Reports | PickerKind::Branch, KeyCode::Char('j')) => {
+                p.cursor = (p.cursor + 1).min(last)
+            }
+            (PickerKind::Reports | PickerKind::Branch, KeyCode::Char('k')) => {
+                p.cursor = p.cursor.saturating_sub(1)
+            }
             (_, KeyCode::Down) => p.cursor = (p.cursor + 1).min(last),
             (_, KeyCode::Up) => p.cursor = p.cursor.saturating_sub(1),
             (_, KeyCode::PageDown) => p.cursor = (p.cursor + page).min(last),
@@ -3344,28 +3580,12 @@ impl App {
                 self.refilter(keep);
                 self.center();
             }
-            (PickerKind::Reports, KeyCode::Backspace) => {
-                p.query.pop();
-                p.refilter();
-            }
-            (PickerKind::Reports, KeyCode::Char(c)) => {
-                p.query.push(c);
-                p.refilter();
-            }
             (PickerKind::Reports, KeyCode::Enter) => {
                 if let Some(&i) = p.filtered.get(p.cursor) {
                     let (query, cursor) = (p.query.clone(), p.cursor);
                     self.picker = None;
                     self.open_archived(i, query, cursor);
                 }
-            }
-            (PickerKind::Branch, KeyCode::Backspace) => {
-                p.query.pop();
-                p.refilter();
-            }
-            (PickerKind::Branch, KeyCode::Char(c)) => {
-                p.query.push(c);
-                p.refilter();
             }
             (PickerKind::Branch, KeyCode::Tab) => self.picker = None,
             (PickerKind::Sweep, KeyCode::Char('j')) => p.cursor = (p.cursor + 1).min(last),
@@ -3387,9 +3607,15 @@ impl App {
                     self.say(format!("sweep failed to start: {e:#}"), true);
                 }
             }
+            (PickerKind::Releases, KeyCode::Char('j')) => p.cursor = (p.cursor + 1).min(last),
+            (PickerKind::Releases, KeyCode::Char('k')) => p.cursor = p.cursor.saturating_sub(1),
+            (PickerKind::Releases, KeyCode::Enter) => {
+                let i = p.cursor;
+                self.picker = None;
+                self.ask_release(i);
+            }
             (PickerKind::Related, KeyCode::Char('j')) => p.cursor = (p.cursor + 1).min(last),
             (PickerKind::Related, KeyCode::Char('k')) => p.cursor = p.cursor.saturating_sub(1),
-            (PickerKind::Related, KeyCode::Char('h') | KeyCode::Left) => self.picker = None,
             (PickerKind::Related, KeyCode::Enter | KeyCode::Char(' ')) => {
                 let at = p.cursor;
                 self.related_act(at, key.code == KeyCode::Enter);
@@ -3436,9 +3662,11 @@ impl App {
                     .collect();
                 self.picker = None;
                 if chosen.is_empty() {
-                    self.say("nothing to squish: Space selects a branch", true);
+                    self.say("nothing to squish: 'Space' selects a branch", true);
                 } else if let Err(e) = self.start_squish(&chosen) {
                     self.say(format!("squish failed to start: {e:#}"), true);
+                } else if self.squish_from_overview {
+                    self.return_to_overview();
                 }
             }
             (PickerKind::Branch, KeyCode::Enter) => {
@@ -3458,6 +3686,8 @@ impl App {
     pub fn switch_upstream(&mut self, name: &str) {
         match self.cat.set_upstream(name) {
             Ok(()) => {
+                let name = self.cat.upstream_name.clone();
+                crate::config::remember_upstream(&self.cat.repo, &name);
                 self.skipped = self.cat.skipped_notable();
                 self.marks.retain(|_, d| *d == Direction::Revert);
                 self.mark_undo.clear();
@@ -3480,11 +3710,19 @@ impl App {
         let Some(p) = self.picker.as_ref() else {
             return;
         };
-        let w = (area.width * 3 / 5).clamp(40.min(area.width), area.width);
+        // Commit subjects are long: the branch's commits take the overview's width.
+        let share = if p.kind == PickerKind::Commits { 9 } else { 6 };
+        let w = (area.width * share / 10).clamp(40.min(area.width), area.width);
         let h = match p.kind {
-            PickerKind::States | PickerKind::Sweep | PickerKind::Squish | PickerKind::Related => {
-                (p.items.len() as u16 + 4).min(area.height)
-            }
+            PickerKind::States
+            | PickerKind::Sweep
+            | PickerKind::Squish
+            | PickerKind::Releases
+            | PickerKind::Related => (p.items.len() as u16 + 4).min(area.height),
+            PickerKind::Commits => (p.items.len() as u16 + 2)
+                .min(area.height * 4 / 5)
+                .max(6)
+                .min(area.height),
             PickerKind::Branch | PickerKind::Reports => {
                 (area.height * 3 / 5).clamp(8.min(area.height), area.height)
             }
@@ -3508,11 +3746,19 @@ impl App {
                     ]))
                 }
                 PickerKind::Sweep => ListItem::new(self.sweep_row(p, i, w as usize - 2)),
-                PickerKind::Reports => ListItem::new(p.items[i].clone()),
+                PickerKind::Reports | PickerKind::Releases => ListItem::new(p.items[i].clone()),
                 PickerKind::Related => ListItem::new(self.rel_line_view(i)),
                 PickerKind::Squish => {
                     let mark = if p.checked[i] { "[x]" } else { "[ ]" };
                     ListItem::new(format!("{mark} {:>2}. {}", i + 1, p.items[i]))
+                }
+                PickerKind::Commits => {
+                    let (mark, style) = if p.checked[i] {
+                        ("[x]", Style::new())
+                    } else {
+                        ("[ ]", Style::new().fg(Color::DarkGray))
+                    };
+                    ListItem::new(format!("{mark} {}", p.items[i])).style(style)
                 }
                 PickerKind::Branch => {
                     let cur = if p.items[i] == self.cat.upstream_name {
@@ -3529,19 +3775,21 @@ impl App {
                 " Show which states?  Space toggle, a all, n none, Enter apply, Esc cancel "
                     .to_string()
             }
-            PickerKind::Branch => format!(
-                " Upstream branch: {}_  (type to filter, Enter use, Esc close) ",
-                p.query
-            ),
-            PickerKind::Reports => format!(
-                " Reports {}/{}, newest first: {}_  (type to search inside them, Enter open, Esc \
-                 close) ",
-                p.filtered.len(),
-                p.items.len(),
-                p.query
-            ),
+            PickerKind::Branch => {
+                let (search, keys) = p.search_title("filter");
+                format!(" Upstream branch{search}  ({keys}, Enter use) ")
+            }
+            PickerKind::Reports => {
+                let (search, keys) = p.search_title("search inside them");
+                format!(
+                    " Reports {}/{}, newest first{search}  ({keys}, Enter open) ",
+                    p.filtered.len(),
+                    p.items.len()
+                )
+            }
             PickerKind::Squish => p.title.clone().unwrap_or_else(|| squish_title(false)),
-            PickerKind::Related => p.title.clone().unwrap_or_default(),
+            PickerKind::Related | PickerKind::Releases => p.title.clone().unwrap_or_default(),
+            PickerKind::Commits => self.commits_title(p),
             PickerKind::Sweep => p.title.clone().unwrap_or_else(|| {
                 " Sweep which commits?  (Space redo, Enter start, Esc close) ".to_string()
             }),
@@ -3708,13 +3956,17 @@ impl App {
             (
                 "INCLUDED",
                 Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD),
-                "already in the tree; Space marks it for revert",
+                if r.whole {
+                    "came in whole; not one to revert"
+                } else {
+                    "already in the tree; 'Space' marks it for revert"
+                },
             )
         } else {
             (
                 "NOT INCLUDED",
                 Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                "not in the tree; Space marks it to pick",
+                "not in the tree; 'Space' marks it to pick",
             )
         };
         out.push(Line::from(vec![
@@ -3750,6 +4002,19 @@ impl App {
                 ),
                 Span::styled(format!("  {meaning}"), Style::new().fg(Color::DarkGray)),
             ]));
+            if let Some(a) = crate::advice::of(&self.cat, i) {
+                out.push(Line::from(vec![
+                    Span::styled(
+                        format!("{:>10}  ", "ADVICE"),
+                        Style::new().fg(Color::DarkGray),
+                    ),
+                    Span::styled(a.what, Style::new().add_modifier(Modifier::BOLD)),
+                ]));
+                out.push(head("why", a.why));
+            }
+            if let Some(files) = self.cat.revert_conflict(&r.sha) {
+                out.push(head("revert", format!("conflicts in {}", files.join(", "))));
+            }
             if self.cat.high_water() == Some(i) {
                 let how = if self.cat.marker_is_manual() {
                     "set by hand (m clears)"
@@ -3765,12 +4030,9 @@ impl App {
                 ));
             }
         }
-        for c in &r.cve_introduces {
+        for c in r.cve_introduces.iter().filter(|_| !r.whole) {
             let verdict = match self.cat.cve_facts(c) {
-                Some(f) if !f.fixed_present.is_empty() => {
-                    let by = self.cat.rows[f.fixed_present[0]].short().to_string();
-                    format!("fixed in the tree by {by}")
-                }
+                Some(f) if f.is_fixed() => self.cat.fixed_how(f),
                 Some(f) if !f.fix_available.is_empty() => {
                     let live = self.cat.compiled_fixes(f);
                     let idle = f.fix_available.len() - live.len();
@@ -3800,7 +4062,11 @@ impl App {
                         v
                     }
                 }
-                _ => "no fix in range: revert to remove it".to_string(),
+                Some(f) => match &f.elsewhere {
+                    Some(p) => format!("not fixed upstream; fix published in {}", p.version),
+                    None => "no fix published".to_string(),
+                },
+                None => "no fix published".to_string(),
             };
             out.push(Line::from(vec![
                 Span::styled(
@@ -3819,6 +4085,10 @@ impl App {
             if let Some(i) = self.current_index() {
                 if self.cat.fix_is_moot(i) {
                     v.push_str("  (moot: the vulnerable commit is not in the tree)");
+                }
+                let reopened = self.cat.reopened_by_revert(i);
+                if !reopened.is_empty() {
+                    v.push_str("  (open again if this commit is reverted)");
                 }
             }
             out.push(head("fixes", v));
@@ -3948,7 +4218,12 @@ impl App {
     }
 
     fn render_right(&mut self, frame: &mut Frame, area: Rect) {
-        let detail = self.detail_lines();
+        let inner = area.width.saturating_sub(2) as usize;
+        let detail: Vec<Line> = self
+            .detail_lines()
+            .into_iter()
+            .flat_map(|l| wrap_field(l, inner))
+            .collect();
         let detail_h = (detail.len() as u16 + 2).min(area.height / 2).max(3);
         let parts =
             Layout::vertical([Constraint::Length(detail_h), Constraint::Min(1)]).split(area);
@@ -4067,6 +4342,10 @@ impl App {
     /// first when a job is shown, then the pane's (`key_style` colours each). What does not fit
     /// is left to the help screen, which the last hint names.
     fn footer_lines(&self, width: usize) -> Vec<Line<'static>> {
+        // The overview names its own keys inside its window; the list's do nothing under it.
+        if self.overview.is_some() {
+            return vec![Line::default()];
+        }
         let filt = self.filter_label();
         let keys = match self.focus {
             Focus::List => LIST_KEYS,
@@ -4122,13 +4401,33 @@ impl App {
             .collect()
     }
 
-    /// Rows the bottom bar needs at `width`: one for input and status, else the key hints.
-    fn bar_height(&self, width: u16) -> u16 {
+    /// The message at the foot of the screen, wrapped to `width` so that all of it can be read. It
+    /// takes at most `max` rows; what is left out beyond that ends in an ellipsis.
+    fn status_lines(&self, width: u16, max: usize) -> Vec<String> {
+        // An overview question is drawn in its window, beside the keys that answer it.
+        if self.status.is_empty() || self.overview_asks() {
+            return Vec::new();
+        }
+        let width = (width as usize).saturating_sub(2).max(1);
+        let mut lines = crate::text::wrap_words(&self.status, width);
+        let max = max.max(1);
+        if lines.len() > max {
+            lines.truncate(max);
+            let last = lines.last_mut().expect("at least one row");
+            *last = last.chars().take(width - 1).chain(['…']).collect();
+        }
+        lines
+    }
+
+    /// Rows the bottom bar needs on a screen of `width` by `height`: one for input, else the
+    /// message (at most half the screen) and the key hints.
+    fn bar_height(&self, width: u16, height: u16) -> u16 {
         if self.input.is_some() {
             1
         } else {
             // A message takes its own row above the key hints, which stay visible.
-            u16::from(!self.status.is_empty()) + self.footer_lines(width as usize).len() as u16
+            let status = self.status_lines(width, height as usize / 2);
+            (status.len() + self.footer_lines(width as usize).len()) as u16
         }
     }
 
@@ -4161,19 +4460,24 @@ impl App {
             );
             return;
         }
-        if !self.status.is_empty() {
+        let footer = self.footer_lines(area.width as usize);
+        let room = (area.height as usize).saturating_sub(footer.len());
+        let status = self.status_lines(area.width, room);
+        if !status.is_empty() {
             let style = if self.status_is_error {
                 Style::new().fg(Color::Red)
             } else {
                 Style::new().fg(Color::Yellow)
             };
-            let mut lines = vec![Line::from(Span::styled(format!(" {}", self.status), style))];
-            lines.extend(self.footer_lines(area.width as usize));
+            let mut lines: Vec<Line> = status
+                .into_iter()
+                .map(|l| Line::from(Span::styled(format!(" {l}"), style)))
+                .collect();
+            lines.extend(footer);
             frame.render_widget(Paragraph::new(lines), area);
             return;
         }
-        let lines = self.footer_lines(area.width as usize);
-        frame.render_widget(Paragraph::new(lines), area);
+        frame.render_widget(Paragraph::new(footer), area);
     }
 }
 
@@ -4218,7 +4522,7 @@ const LIST_KEYS: &[(&str, &str, &str)] = &[
     (
         "O",
         "reports",
-        "every saved report, newest first; type to search inside them, Enter opens",
+        "every saved report, newest first; '/' searches inside them, 'Enter' opens",
     ),
     ("b", "base", "back to the base"),
     ("f", "frontier", "where the sweep left off"),
@@ -4241,7 +4545,7 @@ const LIST_KEYS: &[(&str, &str, &str)] = &[
     (
         "w",
         "secure report",
-        "the secure worker's report beside a list of its commits, to mark there; w closes",
+        "the secure worker's report beside a list of its commits: s next part, I includes what is ready",
     ),
     (
         "W",
@@ -4314,7 +4618,7 @@ const LIST_KEYS: &[(&str, &str, &str)] = &[
         "S",
         "sweep",
         "sweep in the background: CVE fixes, to cursor, unprocessed, marked, redo, next 10/100/N, \
-         breaks; over a running sweep, the entry chosen replaces it and x stops it",
+         breaks; over a running sweep, the entry chosen replaces it and 'x' stops it",
     ),
     (
         "J",
@@ -4331,10 +4635,14 @@ const LIST_KEYS: &[(&str, &str, &str)] = &[
         "V",
         "overview",
         "the state of the work: carried commits, toboggan/* branches waiting (merge M, retire D, \
-         squish B), newest reports, free disk",
+         squish B), a branch's commits to leave out or put back Enter, undo the last merge u, pull fetched commits p, the attic (restore R, reclaim G), newest reports, free disk",
     ),
     ("?", "help", "this screen"),
-    ("q", "quit", "quit (also ^c)"),
+    (
+        "q",
+        "quit",
+        "quit (also ^c); Esc closes what is open, and quits when nothing is",
+    ),
 ];
 
 /// The patch / log pane keys, as `LIST_KEYS`.
@@ -4342,7 +4650,12 @@ const DIFF_KEYS: &[(&str, &str, &str)] = &[
     ("j/k", "scroll", "scroll a line"),
     ("^d/^u", "page", "half a page; PgUp/PgDn a page"),
     ("g/G", "ends", "top and bottom"),
-    ("H/L", "sideways", "scroll sideways"),
+    (
+        "h/l",
+        "sideways",
+        "scroll sideways (also H/L, arrows); at the left edge a second h goes to the list, and the \
+         report stays until the cursor moves to another commit",
+    ),
     (
         "v",
         "log/patch",
@@ -4350,9 +4663,9 @@ const DIFF_KEYS: &[(&str, &str, &str)] = &[
     ),
     ("o", "report", "close the report"),
     (
-        "h",
+        "Esc",
         "back",
-        "back to the list, or to the O picker for a report opened there (Esc, left arrow)",
+        "close the report, back to the picker it was opened from; from a patch or log, to the list",
     ),
     ("q", "quit", "quit"),
 ];
@@ -4394,6 +4707,8 @@ pub fn pulse_colour(level: f64) -> Color {
 pub fn state_style(st: State) -> Style {
     match st {
         State::CveToRevert => Style::new().fg(Color::Magenta),
+        State::CveBackport => Style::new().fg(Color::LightMagenta),
+        State::CveKeep => Style::new().fg(Color::Magenta).add_modifier(Modifier::DIM),
         State::CveOnTree => Style::new()
             .fg(Color::LightMagenta)
             .add_modifier(Modifier::BOLD),
@@ -4415,7 +4730,20 @@ pub fn state_style(st: State) -> Style {
     }
 }
 
-/// Run the browser on the real terminal until the operator quits.
+/// Read the keys typed so far and answer whether Esc or ^c was among them. The others are dropped:
+/// typed at a screen that did not answer, they would act on whatever comes next.
+fn stop_key_waiting() -> bool {
+    let mut stop = false;
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        if let Ok(Event::Key(k)) = event::read() {
+            let ctrl_c =
+                k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+            stop |= k.code == KeyCode::Esc || ctrl_c;
+        }
+    }
+    stop
+}
+
 /// Browser settings from the command line.
 pub struct Options {
     pub patch_dir: PathBuf,
@@ -4439,7 +4767,10 @@ pub struct Options {
 }
 
 pub fn run(cat: Catalog, run_label: String, opts: Options) -> Result<()> {
-    let mut app = App::new(cat, run_label)?;
+    let mut app = {
+        let _busy = crate::busy::Line::start("reading the history");
+        App::new(cat, run_label)?
+    };
     app.patch_dir = opts.patch_dir;
     app.vulns_dir = opts.vulns_dir;
     app.build_cmd = opts.build_cmd;
@@ -4455,16 +4786,46 @@ pub fn run(cat: Catalog, run_label: String, opts: Options) -> Result<()> {
     }
     app.load_chain();
     app.maybe_welcome();
+    app.check_base_on_open();
+    app.note_other_branch();
+    app.fetch_every(crate::config::upstream_fetch());
     if let Some(note) = opts.note {
         app.say(note, false);
     }
+    if let Some(before) = crate::restart::resumed().and_then(|r| r.browser.as_ref()) {
+        app.restore_state(before);
+    }
     app.worker = Some(DiffWorker::start(app.cat.repo.clone()));
+    app.stop_probe = Some(Box::new(stop_key_waiting));
+    crate::restart::allow(false);
+    // The user was told that a restart waits for them.
+    let mut restart_told = false;
     let mut terminal = ratatui::try_init()?;
-    let result = (|| -> Result<()> {
+    if crate::restart::resumed().is_some() {
+        // What the browser drew before it restarted is still there on a terminal without an
+        // alternate screen.
+        let all = ratatui::crossterm::terminal::ClearType::All;
+        let clear = ratatui::crossterm::terminal::Clear(all);
+        ratatui::crossterm::execute!(std::io::stdout(), clear)?;
+    }
+    // Everything between two waits for a key counts as work; past a moment the strip at the foot
+    // of the list animates until the next frame.
+    let busy = crate::busy::Busy::start();
+    // Whether the browser closes to restart on a new version.
+    let result = (|| -> Result<bool> {
         loop {
+            busy.begin();
             app.pump();
             app.ensure_view();
-            terminal.draw(|f| app.render(f))?;
+            let mut strip = None;
+            let done = terminal.draw(|f| {
+                app.render(f);
+                strip = app.strip;
+                // Building the frame is work too; the strip is put back before it is written.
+                busy.end();
+            })?;
+            busy.frame(done.buffer, strip);
+            busy.begin();
             if app.pending.is_some() {
                 app.run_pending();
                 continue;
@@ -4482,23 +4843,50 @@ pub fn run(cat: Catalog, run_label: String, opts: Options) -> Result<()> {
                 // The W key hint pulses while the worker builds: redraw often enough for a smooth
                 // pulse.
                 PULSE_TICK
-            } else if app.bg_running().is_some() {
+            } else if app.bg_running().is_some() || !app.adopt_checked {
                 // The corner's daemon status still changes while the worker idles.
                 Duration::from_secs(2)
             } else {
                 Duration::from_secs(3600)
             };
-            if !event::poll(wait)? {
+            if crate::restart::requested() {
+                if app.restart_ready() {
+                    return Ok(true);
+                }
+                if !std::mem::replace(&mut restart_told, true) {
+                    app.say(
+                        "toboggan was updated: it restarts once you are back at the list",
+                        false,
+                    );
+                    continue;
+                }
+            }
+            busy.end();
+            // The wait is cut into slices: a restart request does not end it.
+            let until = Instant::now() + wait;
+            let ready = loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if event::poll(left.min(RESTART_LOOK))? {
+                    break true;
+                }
+                if left <= RESTART_LOOK || (crate::restart::requested() && !restart_told) {
+                    break false;
+                }
+            };
+            if !ready {
                 continue;
             }
-            if let Event::Key(key) = event::read()? {
+            let event = event::read()?;
+            busy.begin();
+            if let Event::Key(key) = event {
                 if app.handle_key(key) == Outcome::Quit {
-                    return Ok(());
+                    return Ok(false);
                 }
                 app.follow_head();
             }
             if let Some(sha) = app.take_resolve_request() {
                 // The editor needs the terminal: the screen is restored around it.
+                busy.end();
                 ratatui::restore();
                 let base = app.cat.base.clone();
                 let done = crate::resolve::interactive(&app.cat.repo, &sha, &base);
@@ -4511,11 +4899,31 @@ pub fn run(cat: Catalog, run_label: String, opts: Options) -> Result<()> {
                     Err(e) => app.say(format!("resolve: {e:#}"), true),
                 }
             }
+            if let Some((all, one, afresh)) = app.take_release_request() {
+                busy.end();
+                ratatui::restore();
+                println!("merging {} ...", one.version);
+                let done = app.merge_release(&all, &one, afresh);
+                terminal = ratatui::try_init()?;
+                app.release_merged(&one.version, done);
+            }
+            if let Some(past) = app.take_again_request() {
+                busy.end();
+                ratatui::restore();
+                println!("checking the picks of {} ...", past.version);
+                let done = app.decide_again(&past);
+                terminal = ratatui::try_init()?;
+                app.release_merged(&past.version, done);
+            }
         }
     })();
     app.release_background();
+    drop(busy);
     ratatui::restore();
-    result
+    if result? {
+        crate::restart::exec(&app.resume_state())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4635,6 +5043,42 @@ fn verdict_tag(e: &crate::verdict::Examination) -> Option<String> {
 
 /// The record pane's lines for an examined conflict: the verdict and counts, then the siblings and
 /// the hunks that are not plainly present, at most eight lines in all.
+/// A line of the record pane in rows of at most `width`: its last span, the value, goes on over the
+/// next rows under itself.
+fn wrap_field(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    if line.width() <= width {
+        return vec![line];
+    }
+    let mut spans = line.spans;
+    let Some(value) = spans.pop() else {
+        return Vec::new();
+    };
+    let text = value.content.trim_start();
+    let pad = value.content.len() - text.len();
+    let at = spans.iter().map(Span::width).sum::<usize>() + pad;
+    if at + 8 > width {
+        spans.push(value);
+        return vec![Line::from(spans)];
+    }
+    let mut label = Some(spans);
+    crate::text::wrap_words(text, width - at)
+        .into_iter()
+        .map(|row| match label.take() {
+            Some(mut first) => {
+                first.push(Span::styled(
+                    format!("{}{row}", " ".repeat(pad)),
+                    value.style,
+                ));
+                Line::from(first)
+            }
+            None => Line::from(Span::styled(
+                format!("{}{row}", " ".repeat(at)),
+                value.style,
+            )),
+        })
+        .collect()
+}
+
 fn push_verdict(out: &mut Vec<Line<'static>>, e: &crate::verdict::Examination) {
     let detail = e.detail();
     let style = match e.verdict {
